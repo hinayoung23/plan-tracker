@@ -7,24 +7,26 @@ that were missed while the daemon was down.
 Notifications are dispatched through configured channels.
 """
 
-import json
+import os
+import sqlite3
 import logging
 import sched
 import threading
 import time as _time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from functools import wraps
 
-from plan_tracker.file_lock import LockedFile
+from plan_tracker.file_lock import safe_write_json
+from plan_tracker.runtime_state import document, transaction
+from plan_tracker.reminder_policy import paused, quiet_end
+from plan_tracker.routes import destinations, migrate_email
 
-from plan_tracker.storage import INDEX_FILE, DATA_DIR, load_plan, load_index
-from plan_tracker.notification import EmailChannel, WebhookChannel
+from plan_tracker.storage import INDEX_FILE, DATA_DIR, load_plan, load_index, parse_due_date
 from plan_tracker.notification_queue import (
     enqueue as enqueue_notification,
-    fetch_all as fetch_pending_notifications,
 )
 from plan_tracker.daily_tracker import (
-    get_today_state,
+    get_day_state,
     record_checkin_reminded,
     record_review_reminded,
     check_review_timeout,
@@ -32,6 +34,8 @@ from plan_tracker.daily_tracker import (
     auto_mark_incomplete,
     get_archived_for_date,
     catch_up_past_timeouts,
+    review_id,
+    _load_state as read_daily_state,
 )
 
 logger = logging.getLogger("plan_tracker.reminder")
@@ -43,7 +47,7 @@ RESCHEDULE_MARKER = DATA_DIR / ".reschedule_needed"
 
 def _locked_state():
     """Backwards-compatible wrapper around LockedFile for reminder state."""
-    return LockedFile(STATE_FILE, default={})
+    return document(STATE_FILE, {})
 
 
 def check_now() -> None:
@@ -70,159 +74,202 @@ def _cooldown_now_iso() -> str:
     return _local_now().isoformat()
 
 
-_CLOCK_RECHECK_SECONDS = 60.0
+_HEARTBEAT_SECONDS = 60
+_RELOAD_CHECK_SECONDS = 2
+_RECOVERY_WINDOW = timedelta(hours=3)
+_RETRY_PRIORITY = 2
+
+
+def _atomic(operation):
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        with transaction(STATE_FILE.parent):
+            return operation(self, *args, **kwargs)
+    return run
+
 
 class ReminderEngine:
-
     def __init__(self):
         self._stop = threading.Event()
-        self._sleep_condition = threading.Condition()
-        self._wake_pending = False
-        self._scheduler = sched.scheduler(_time.time, self._interruptible_sleep)
+        self._changed = threading.Event()
+        self._scheduler = sched.scheduler(_time.time, lambda _: None)
         self._thread = None
-
-    # ── Interruptible sleep ─────────────────────────────────────
+        self._heartbeat_at = 0.0
 
     def _signal_wake(self) -> None:
-        """Wake the scheduler immediately (Condition-based, zero-polling)."""
-        with self._sleep_condition:
-            self._wake_pending = True
-            self._sleep_condition.notify_all()
-
-    def _interruptible_sleep(self, delay: float) -> None:
-        """Sleep with Condition: low-latency, zero-busy-polling.
-
-        Rechecks the clock at most every _CLOCK_RECHECK_SECONDS to
-        handle system sleep, NTP corrections, and DST transitions.
-        """
-        if delay <= 0:
-            return
-        timeout = min(delay, _CLOCK_RECHECK_SECONDS)
-        with self._sleep_condition:
-            if self._wake_pending:
-                self._wake_pending = False
-                return
-            self._sleep_condition.wait_for(
-                lambda: self._stop.is_set() or self._wake_pending,
-                timeout=timeout,
-            )
-            if self._wake_pending:
-                self._wake_pending = False
-
-    # ── Lifecycle ─────────────────────────────────────────────────
+        self._changed.set()
 
     def start(self):
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self._cleanup_notification_queue()
-        self._check_all()
-        self._wake_pending_notifications()
-        self._schedule_all_events()  # includes queue cleanup at 03:00
         self._thread = threading.Thread(
-            target=self._scheduler.run, daemon=True, name="plan-tracker-reminder",
+            target=self._run_loop, daemon=True, name="plan-tracker-reminder",
         )
         self._thread.start()
-        self._reschedule_thread = threading.Thread(
-            target=self._reschedule_watch, daemon=True,
-            name="plan-tracker-reschedule-watch",
-        )
-        self._reschedule_thread.start()
-        logger.info("Reminder engine started (event-scheduled mode)")
 
-    def _reschedule_watch(self) -> None:
-        """Periodically check for a reschedule marker file.
-
-        The MCP server touches this file when a plan is created or
-        its reminder config changes, so the running scheduler picks
-        up new plans without a daemon restart.
-        """
-        while not self._stop.is_set():
-            with self._sleep_condition:
-                self._sleep_condition.wait_for(
-                    lambda: self._stop.is_set(), timeout=60)
-            if self._stop.is_set():
-                break
+    def _run_loop(self):
+        """Own the scheduler, including reloads, on this thread."""
+        self._scheduler = sched.scheduler(_time.time, lambda _: None)
+        self._cleanup_notification_queue()
+        for entry in load_index().get("plans", []):
             try:
-                if RESCHEDULE_MARKER.exists():
+                migrate_email(STATE_FILE.parent, entry["name"])
+            except (OSError, ValueError):
+                logger.warning("Legacy email configuration requires local review")
+        self._check_all()
+        self._recover_missed()
+        self._schedule_all_events()
+        logger.info("Reminder engine started (event-scheduled mode)")
+        last_tick = _time.time()
+        while not self._stop.is_set():
+            self._changed.clear()
+            try:
+                now = _time.time()
+                try:
                     RESCHEDULE_MARKER.unlink()
-                    logger.info("Reschedule marker detected — reloading events")
+                    reload_requested = True
+                except FileNotFoundError:
+                    reload_requested = False
+                drift = now - last_tick
+                if drift > 120:
+                    self._check_all()
+                    self._recover_missed()
+                if drift > 120 or drift < -2:
+                    reload_requested = True
+                if reload_requested:
                     self._schedule_all_events()
-                self._wake_pending_notifications()
-            except OSError:
-                pass
+                    self._write_health(force=True)
+                    logger.info("Reminder schedule reloaded")
+                delay = self._scheduler.run(blocking=False)
+                self._write_health()
+                last_tick = now
+                self._changed.wait(min(max(delay, 0.0), _RELOAD_CHECK_SECONDS)
+                                   if delay is not None else _RELOAD_CHECK_SECONDS)
+            except (OSError, ValueError, sqlite3.Error):
+                logger.exception("Reminder loop iteration failed")
+                self._changed.wait(_RELOAD_CHECK_SECONDS)
+
+    def _run_event(self, callback, args):
+        try:
+            callback(*args)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            logger.exception("Scheduled reminder failed (%s); retrying", callback.__name__)
+            self._scheduler.enter(30, _RETRY_PRIORITY, self._run_event, (callback, args))
+
+    def _enter(self, deadline: datetime, callback, args):
+        self._scheduler.enterabs(deadline.timestamp(), 1, self._run_event, (callback, args))
+
+    def _write_health(self, force=False):
+        from plan_tracker import __version__
+        now = _time.time()
+        if not force and now - self._heartbeat_at < _HEARTBEAT_SECONDS:
+            return
+        pending = self._scheduler.queue
+        next_event = next((event for event in pending
+                           if event.argument[0] != self._fire_queue_cleanup), None)
+        info = {"version": __version__, "pid": os.getpid(), "heartbeat": now,
+                "next_at": next_event.time if next_event else None,
+                "next_kind": next_event.argument[0].__name__ if next_event else None}
+        safe_write_json(STATE_FILE.parent / "runtime-health.json", info)
+        with document(STATE_FILE.parent / "scheduler-history.json", {}) as history:
+            history["last_active"] = now
+        self._heartbeat_at = now
+
+    def _recover_missed(self):
+        with document(STATE_FILE.parent / "scheduler-history.json", {}, write=False) as history:
+            last = history.get("last_active")
+        now = _local_now()
+        if not isinstance(last, (int, float)) or last >= now.timestamp() - 120:
+            return
+        start = max(datetime.fromtimestamp(last), datetime.combine(
+            (now - timedelta(days=7)).date(), datetime.min.time()))
+        daily = read_daily_state()
+        for entry in load_index().get("plans", []):
+            plan = load_plan(entry["name"])
+            if not plan:
+                continue
+            config = plan.get("reminders", {})
+            if not config.get("enabled", True) or not config.get("missed_summary_enabled", True):
+                continue
+            try:
+                created = datetime.fromisoformat(plan["created_at"]).astimezone().replace(tzinfo=None)
+            except (KeyError, ValueError, TypeError):
+                created = start
+            gaps = self._missed_slots(entry["name"], config, daily, max(start, created), now)
+            if not gaps:
+                continue
+            with document(STATE_FILE.parent / "scheduler-history.json", {}) as history:
+                summarized = history.setdefault("summarized", {})
+                name = entry["name"]
+                old = {slot for slot in summarized.get(name, []) if slot[:10] >= start.date().isoformat()}
+                current = [slot for slot in gaps if slot not in old]
+                if current:
+                    self._dispatch([{
+                        "plan_name": name, "plan_title": entry["title"], "type": "missed_summary",
+                        "message": "错过的提醒：\n" + "\n".join(current),
+                        "event_key": f"{name}:missed:{','.join(current)}",
+                    }])
+                    summarized[name] = sorted(old.union(current))
+
+    @staticmethod
+    def _missed_slots(name, config, daily, start, now):
+        day = start.date()
+        gaps = []
+        while day <= now.date():
+            if paused(config, datetime.combine(day, datetime.min.time())):
+                day += timedelta(days=1)
+                continue
+            status = daily.get(name, {}).get(day.isoformat(), {})
+            for kind, title, default in (
+                ("checkin", "早间提醒", "08:30"), ("review", "晚间确认", "21:30"),
+            ):
+                slot = config.get(f"daily_{kind}_time", default)
+                if not _validate_time_str(slot) or not config.get(f"daily_{kind}_enabled", True):
+                    continue
+                h, m = map(int, slot.split(":"))
+                target = datetime.combine(day, datetime.min.time()).replace(hour=h, minute=m)
+                if start < target <= now - _RECOVERY_WINDOW and not status.get(f"{kind}_reminded"):
+                    if kind != "review" or not status.get("confirmed"):
+                        gaps.append(f"{day.isoformat()} {title}")
+            day += timedelta(days=1)
+        return gaps
 
     def stop(self):
-        with self._sleep_condition:
-            self._stop.set()
-            self._sleep_condition.notify_all()
-        for event in list(self._scheduler.queue):
-            self._scheduler.cancel(event)
-        if self._thread:
+        self._stop.set()
+        self._changed.set()
+        if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=5)
         logger.info("Reminder engine stopped")
 
     def check_now(self):
-        """Manually trigger an immediate check of all plans."""
         self._check_all()
 
     def schedule_plan(self, plan_name: str) -> None:
-        """Re-schedule all events for a single plan immediately.
-
-        Cancels old events for this plan, schedules new ones, and
-        wakes the scheduler if a new event is earlier than the next
-        queued event.
-        """
-        self._cancel_plan_events(plan_name)
-
-        plan = load_plan(plan_name)
-        if not plan:
-            return
-        reminders = plan.get("reminders", {})
-        if not reminders.get("enabled", True):
-            return
-
-        if reminders.get("daily_checkin_enabled", True):
-            t = reminders.get("daily_checkin_time", "08:30")
-            self._schedule_event(t, self._fire_daily_checkin, plan_name)
-
-        if reminders.get("daily_review_enabled", True):
-            t = reminders.get("daily_review_time", "21:30")
-            self._schedule_event(t, self._fire_daily_review, plan_name)
-            self._schedule_pending_review_timeouts(plan_name, reminders)
-
-        t = reminders.get("daily_checkin_time", "08:30")
-        self._schedule_event(t, self._fire_milestone_check, plan_name, offset_minutes=5)
-
-        weekly_day = reminders.get("weekly_checkin_day", "")
-        if weekly_day:
-            wtime = reminders.get("weekly_checkin_time", "09:00")
-            self._schedule_weekly_event(wtime, weekly_day, plan_name)
-
-        was_stopped = self._stop.is_set()
+        RESCHEDULE_MARKER.touch()
         self._signal_wake()
 
-
     def _schedule_pending_review_timeouts(self, plan_name: str, reminders: dict) -> None:
-        """Restore today's pending review and any open windows from previous days."""
+        """Restore delivered review windows within the catch-up period."""
         timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
-        today = _today_str()
         for review_date, deadline in pending_review_deadlines(plan_name, timeout_minutes).items():
-            if review_date == today or deadline.astimezone().date().isoformat() >= today:
-                self._schedule_review_timeout(plan_name, review_date, deadline)
+            self._schedule_review_timeout(plan_name, review_date, deadline)
 
     def _schedule_review_timeout(self, plan_name: str, review_date: str, deadline: datetime) -> None:
-        self._scheduler.enterabs(
-            deadline.timestamp(), 1, self._fire_review_timeout, (plan_name, review_date),
-        )
+        self._enter(deadline, self._fire_review_timeout, (plan_name, review_date))
 
-    def _fire_weekly_check(self, plan_name: str) -> None:
+    @_atomic
+    def _fire_weekly_check(self, plan_name: str, slot: tuple[str, str] | None = None) -> None:
         """Fire a weekly summary and self-reschedule for next week."""
         plan = load_plan(plan_name)
         if plan:
             entry = _plan_index_entry(plan_name)
-            if entry:
-                # Generate and dispatch the weekly notification
+            reminders = plan.get("reminders", {})
+            configured = (reminders.get("weekly_checkin_time", "09:00"),
+                          reminders.get("weekly_checkin_day", ""))
+            if slot is not None and slot != configured:
+                return
+            if entry and reminders.get("enabled", True) and not paused(reminders, _local_now()):
                 note = _build_weekly(entry, plan)
                 self._dispatch([note])
 
@@ -251,22 +298,17 @@ class ReminderEngine:
         if days_ahead < 0 or (days_ahead == 0 and target <= now):
             days_ahead += 7
         target += timedelta(days=days_ahead)
-        self._scheduler.enterabs(target.timestamp(), 1,
-                                self._fire_weekly_check, (plan_name,))
+        self._enter(target, self._fire_weekly_check, (plan_name, (time_str, day_name)))
         logger.debug("Scheduled weekly check for %s at %s", plan_name, target.isoformat())
 
 
     # ── Scheduling ────────────────────────────────────────────────
 
-    def _cancel_plan_events(self, plan_name: str) -> None:
-        """Remove all scheduled events for a plan."""
-        for event in list(self._scheduler.queue):
-            if len(event.argument) > 0 and event.argument[0] == plan_name:
-                self._scheduler.cancel(event)
-
     def _schedule_all_events(self) -> None:
         """Reload and re-schedule all events, then wake the scheduler."""
-        for event in list(self._scheduler.queue):
+        previous = {}
+        for event in self._scheduler.queue:
+            previous.setdefault(event.argument, event)
             self._scheduler.cancel(event)
         self._schedule_event("03:00", self._fire_queue_cleanup, "__system__")
 
@@ -283,29 +325,40 @@ class ReminderEngine:
 
             if reminders.get("daily_checkin_enabled", True):
                 t = reminders.get("daily_checkin_time", "08:30")
-                self._schedule_event(t, self._fire_daily_checkin, entry["name"])
+                self._schedule_event(t, self._fire_daily_checkin, entry["name"], args=(t,))
 
             if reminders.get("daily_review_enabled", True):
                 t = reminders.get("daily_review_time", "21:30")
-                self._schedule_event(t, self._fire_daily_review, entry["name"])
+                self._schedule_event(t, self._fire_daily_review, entry["name"], args=(t,))
                 self._schedule_pending_review_timeouts(entry["name"], reminders)
 
             t = reminders.get("daily_checkin_time", "08:30")
             self._schedule_event(t, self._fire_milestone_check, entry["name"],
-                                offset_minutes=5)
+                                offset_minutes=5, args=(t,))
 
             weekly_day = reminders.get("weekly_checkin_day", "")
             if weekly_day:
                 wtime = reminders.get("weekly_checkin_time", "09:00")
                 self._schedule_weekly_event(wtime, weekly_day, entry["name"])
 
-        # Wake the scheduler — save and restore _stop to avoid
-        # interfering with a genuine daemon shutdown in progress.
-        was_stopped = self._stop.is_set()
+        # Preserve an unchanged slot if it came due while the schedule was being rebuilt.
+        # Older recurring slots are handled by the downtime recovery path.
+        now = _local_now().timestamp()
+        for event in self._scheduler.queue:
+            old = previous.get(event.argument)
+            if old is None:
+                continue
+            if event.argument[0] == self._fire_review_timeout:
+                retain = old.priority == _RETRY_PRIORITY and event.time <= min(now, old.time)
+            else:
+                retain = now - _RECOVERY_WINDOW.total_seconds() < old.time < event.time
+            if retain:
+                self._scheduler.cancel(event)
+                self._scheduler.enterabs(old.time, old.priority, old.action, old.argument)
         self._signal_wake()
 
     def _schedule_event(self, time_str: str, callback, plan_name: str,
-                        offset_minutes: int = 0) -> None:
+                        offset_minutes: int = 0, *, args: tuple = ()) -> None:
         """Schedule *callback(plan_name)* at the next occurrence of HH:MM (+ offset)."""
         if not _validate_time_str(time_str):
             logger.warning("Invalid time string '%s' for plan '%s' — skipping", time_str, plan_name)
@@ -319,139 +372,100 @@ class ReminderEngine:
         target += timedelta(minutes=offset_minutes)
         if target <= now:
             target += timedelta(days=1)
-        self._scheduler.enterabs(target.timestamp(), 1, callback, (plan_name,))
+        self._enter(target, callback, (plan_name, *args))
         logger.debug("Scheduled %s for %s at %s",
                      callback.__name__, plan_name, target.isoformat())
 
     # ── Event callbacks ───────────────────────────────────────────
 
-    def _fire_daily_checkin(self, plan_name: str) -> None:
-        """Fire the morning check-in reminder, then reschedule."""
+    @_atomic
+    def _fire_daily_checkin(self, plan_name: str, slot: str | None = None) -> None:
         plan = load_plan(plan_name)
         if not plan:
             return
         reminders = plan.get("reminders", {})
-
-        cooldown_key = f"{plan_name}:daily_checkin"
-        should_send = False
-        with _locked_state() as state:
-            if _should_notify(state, cooldown_key, "daily_checkin"):
-                state[cooldown_key] = {"type": "daily_checkin", "time": _cooldown_now_iso()}
-                should_send = True
-
-        if should_send:
-            today_state = get_today_state(plan_name)
-            if not today_state.get("checkin_reminded"):
-                record_checkin_reminded(plan_name)
-                milestone = _get_active_milestone(plan)
-                archived = get_archived_for_date(plan_name, _today_str())
-                entry = _plan_index_entry(plan_name)
-                if entry:
-                    self._dispatch([
-                        _build_daily_checkin(entry, plan, milestone, archived),
-                    ])
-
-        # Reschedule for tomorrow
-        if reminders.get("daily_checkin_enabled", True):
-            t = reminders.get("daily_checkin_time", "08:30")
-            self._schedule_event(t, self._fire_daily_checkin, plan_name)
-
-    def _fire_daily_review(self, plan_name: str) -> None:
-        """Fire the evening review reminder, then reschedule."""
-        plan = load_plan(plan_name)
-        if not plan:
+        if not reminders.get("enabled", True) or not reminders.get("daily_checkin_enabled", True):
             return
-        reminders = plan.get("reminders", {})
-        timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
-        review_date = _today_str()
+        configured = reminders.get("daily_checkin_time", "08:30")
+        if slot is not None and slot != configured:
+            return
+        entry = _plan_index_entry(plan_name)
+        date = _slot_date(_local_now(), slot) if slot is not None else _today_str()
+        if entry and date:
+            self._dispatch(self._daily_note(entry, plan, "checkin", date))
+        self._schedule_event(configured, self._fire_daily_checkin, plan_name, args=(configured,))
 
-        cooldown_key = f"{plan_name}:daily_review"
-        should_send = False
-        with _locked_state() as state:
-            if _should_notify(state, cooldown_key, "daily_review"):
-                state[cooldown_key] = {"type": "daily_review", "time": _cooldown_now_iso()}
-                should_send = True
-
-        if should_send:
-            today_state = get_today_state(plan_name)
-            if not today_state.get("review_reminded"):
-                review_date = record_review_reminded(plan_name)
-                milestone = _get_active_milestone(plan)
-                entry = _plan_index_entry(plan_name)
-                if entry:
-                    self._dispatch([
-                        _build_daily_review(entry, plan, milestone, timeout_minutes),
-                    ])
-
-        # Reschedule for tomorrow
-        if reminders.get("daily_review_enabled", True):
-            t = reminders.get("daily_review_time", "21:30")
-            self._schedule_event(t, self._fire_daily_review, plan_name)
-
-        deadline = pending_review_deadlines(plan_name, timeout_minutes).get(review_date)
-        if deadline is not None:
-            self._schedule_review_timeout(plan_name, review_date, deadline)
-
-    def _fire_review_timeout(self, plan_name: str, review_date: str) -> None:
-        """Check for review timeout and auto-mark if needed."""
+    @_atomic
+    def _fire_daily_review(self, plan_name: str, slot: str | None = None) -> None:
         plan = load_plan(plan_name)
         if not plan:
             return
         reminders = plan.get("reminders", {})
         if not reminders.get("enabled", True) or not reminders.get("daily_review_enabled", True):
             return
-        timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
+        configured = reminders.get("daily_review_time", "21:30")
+        if slot is not None and slot != configured:
+            return
+        entry = _plan_index_entry(plan_name)
+        review_date = _slot_date(_local_now(), slot) if slot is not None else _today_str()
+        if entry and review_date:
+            self._dispatch(self._daily_note(entry, plan, "review", review_date))
 
+        self._schedule_event(configured, self._fire_daily_review, plan_name, args=(configured,))
+        timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
+        deadline = pending_review_deadlines(plan_name, timeout_minutes).get(review_date)
+        if deadline is not None and not paused(reminders, _local_now()):
+            self._schedule_review_timeout(plan_name, review_date, deadline)
+
+    @_atomic
+    def _fire_review_timeout(self, plan_name: str, review_date: str) -> None:
+        plan = load_plan(plan_name)
+        if not plan:
+            return
+        reminders = plan.get("reminders", {})
+        if not reminders.get("enabled", True) or not reminders.get("daily_review_enabled", True):
+            return
+        current = _local_now()
+        if paused(reminders, current):
+            resume = datetime.fromisoformat(reminders["paused_until"]) + timedelta(days=1)
+            self._schedule_review_timeout(plan_name, review_date, resume)
+            return
+        timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
         deadline = pending_review_deadlines(plan_name, timeout_minutes).get(review_date)
         if deadline is None:
             return
         if datetime.now(timezone.utc) < deadline:
             self._schedule_review_timeout(plan_name, review_date, deadline)
             return
-
         entry = _plan_index_entry(plan_name)
         if entry and auto_mark_incomplete(plan_name, review_date):
             self._dispatch([_build_daily_timeout(entry, [review_date])])
 
-    def _fire_milestone_check(self, plan_name: str) -> None:
+    def _fire_milestone_check(self, plan_name: str, slot: str | None = None) -> None:
         """Check all milestones for one plan (overdue/upcoming/stale/weekly), then reschedule."""
-        self._check_milestones_for_plan(plan_name)
-        # Reschedule for tomorrow (5 min after checkin time)
         plan = load_plan(plan_name)
-        if plan:
-            reminders = plan.get("reminders", {})
-            t = reminders.get("daily_checkin_time", "08:30")
+        if not plan:
+            return
+        reminders = plan.get("reminders", {})
+        t = reminders.get("daily_checkin_time", "08:30")
+        if reminders.get("enabled", True) and (slot is None or slot == t):
+            self._check_milestones_for_plan(plan_name)
             self._schedule_event(t, self._fire_milestone_check, plan_name,
-                                offset_minutes=5)
+                                 offset_minutes=5, args=(t,))
 
     # ── Full check (used on startup and check_now) ────────────────
 
     def _check_all(self) -> None:
-        """Run a full check of all plans. Safe to call anytime — cooldowns
-        prevent duplicates with scheduled events."""
-        index = load_index()
-        if not index or not index.get("plans"):
-            return
-
-        notifications = []
-        for entry in index["plans"]:
-            plan = load_plan(entry["name"])
-            if not plan:
-                continue
-            reminders = plan.get("reminders", {})
-            if not reminders.get("enabled", True):
-                continue
-
-            # Daily reminders
-            daily = self._check_daily(entry, plan)
-            notifications.extend(daily)
-
-            # Milestone checks (inline)
-            msgs = self._check_milestones_for_plan(entry["name"])
-            # _check_milestones_for_plan dispatches internally, so no need to extend
-
-        if notifications:
-            self._dispatch(notifications)
+        for entry in load_index().get("plans", []):
+            try:
+                with transaction(STATE_FILE.parent):
+                    plan = load_plan(entry["name"])
+                    if not plan or not plan.get("reminders", {}).get("enabled", True):
+                        continue
+                    self._dispatch(self._check_daily(entry, plan))
+                    self._check_milestones_for_plan(entry["name"], entry=entry, plan=plan)
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Skipped reminder check for invalid plan data (%s)", entry.get("name"))
 
     def _cleanup_notification_queue(self) -> None:
         """Periodic maintenance: rebuild index, trim queue, trim state."""
@@ -489,63 +503,32 @@ class ReminderEngine:
         except Exception:
             logger.debug("Daily state trim skipped", exc_info=True)
 
-    def _wake_pending_notifications(self) -> None:
-        """Retry webhook wake-ups for queued notifications after an outage.
-
-        The receiver owns actual delivery and reads the private queue.  This
-        sends an empty, non-sensitive wake-up once per configured endpoint;
-        it never duplicates queue entries or includes plan content.
-        """
-        try:
-            pending = fetch_pending_notifications()
-        except Exception:
-            logger.debug("Pending notification check skipped", exc_info=True)
-            return
-        if not pending:
-            return
-
-        endpoints: dict[str, dict] = {}
-        for note in pending:
-            plan_name = note.get("plan_name", "")
-            if not plan_name:
-                continue
-            plan = load_plan(plan_name)
-            if not plan:
-                continue
-            reminders = plan.get("reminders", {})
-            if "webhook" not in reminders.get("notification_channels", []):
-                continue
-            config = reminders.get("webhook", {})
-            url = config.get("url", "")
-            if url:
-                endpoints.setdefault(url, config)
-
-        wakeup = {"type": "queue_wakeup", "message": "", "plan_title": ""}
-        for config in endpoints.values():
-            WebhookChannel(config).send(wakeup, "__queue__", "", "")
-
     def _fire_queue_cleanup(self, _plan_name: str) -> None:
         """Periodic callback to purge delivered notifications."""
         self._cleanup_notification_queue()
         # Reschedule for tomorrow
         self._schedule_event("03:00", self._fire_queue_cleanup, "__system__")
 
-    def _check_milestones_for_plan(self, plan_name: str) -> None:
+    @_atomic
+    def _check_milestones_for_plan(self, plan_name: str, *, entry: dict | None = None,
+                                   plan: dict | None = None) -> None:
         """Check milestones for a single plan and dispatch any notifications."""
-        plan = load_plan(plan_name)
+        plan = plan if plan is not None else load_plan(plan_name)
         if not plan:
             return
-        entry = _plan_index_entry(plan_name)
+        entry = entry if entry is not None else _plan_index_entry(plan_name)
         if not entry:
             return
 
         reminders = plan.get("reminders", {})
+        if not reminders.get("enabled", True) or paused(reminders, _local_now()):
+            return
         before_days = reminders.get("before_due_days", 3)
         notifications = []
 
         with _locked_state() as state:
             for m in plan.get("milestones", []):
-                if m["status"] in ("completed", "blocked"):
+                if not isinstance(m, dict) or m.get("status") in ("completed", "blocked"):
                     continue
                 target = m.get("target_date", "")
                 if not target:
@@ -553,7 +536,7 @@ class ReminderEngine:
                 target_dt = _parse_date(target)
                 if target_dt is None:
                     continue
-                days_remaining = (target_dt - _local_now()).days
+                days_remaining = (target_dt - _local_now().astimezone(timezone.utc)).days
 
                 if days_remaining < 0:
                     key = _cooldown_key(entry['name'], m['id'], "overdue")
@@ -578,103 +561,77 @@ class ReminderEngine:
 
     def _dispatch(self, notifications):
         for note in notifications:
-            plan_name = note["plan_name"]
-            plan = load_plan(plan_name)
+            name = note["plan_name"]
+            plan = load_plan(name)
             if not plan:
                 continue
-            channels = plan.get("reminders", {}).get("notification_channels", ["mcp"])
+            reminders = plan.get("reminders", {})
+            now = _local_now()
+            after_quiet = quiet_end(reminders, now)
+            available = note.get("available", after_quiet.timestamp() if after_quiet else None)
+            kind = note["type"]
+            milestone_id = note.get("milestone_id", "")
+            event_key = note.get("event_key") or f"{name}:{_today_str()}:{kind}:{milestone_id}"
+            try:
+                routes = destinations(STATE_FILE.parent, plan)
+            except (OSError, ValueError, TypeError):
+                logger.warning("Notification delivery configuration needs review")
+                routes = [{"kind": "unconfigured"}]
+            for destination in routes:
+                enqueue_notification(
+                    plan_name=name, ntype=kind, message=note["message"],
+                    plan_title=note.get("plan_title", name),
+                    milestone_title=note.get("milestone_title", ""), milestone_id=milestone_id,
+                    destination=destination, event_key=event_key, available=available,
+                    policy_deferred=available is not None,
+                    details={key: value for key, value in note.items() if key not in
+                             {"message", "plan_name", "milestone_id", "milestone_title",
+                              "plan_title", "type", "available", "event_key"}},
+                )
 
-            mtitle = note.get("milestone_title", "")
-            mid = note.get("milestone_id", "")
-            plan_title = note.get("plan_title", plan_name)
-            ntype = note.get("type", "info")
-
-            # Enqueue once per notification.  The queue is a universal
-            # delivery store; channel config controls ADDITIONAL delivery
-            # methods (email, webhook), not queue routing.
-            enqueue_notification(
-                plan_name=plan_name, ntype=ntype,
-                message=note["message"], plan_title=plan_title,
-                milestone_title=mtitle, milestone_id=mid,
-            )
-
-            for ch in channels:
-                if ch == "email":
-                    ecfg = plan.get("reminders", {}).get("email", {})
-                    if ecfg.get("enabled"):
-                        EmailChannel(ecfg).send(note, plan_name, mtitle, mid)
-                elif ch == "webhook":
-                    wcfg = plan.get("reminders", {}).get("webhook", {})
-                    if wcfg.get("url"):
-                        WebhookChannel(wcfg).send(note, plan_name, mtitle, mid)
-
-    # ── Daily check (used by _check_all on startup) ───────────────
+    def _daily_note(self, entry: dict, plan: dict, kind: str, date: str) -> list[dict]:
+        reminders = plan.get("reminders", {})
+        now = _local_now()
+        if paused(reminders, now):
+            return []
+        name = entry["name"]
+        state = get_day_state(name, date)
+        if state.get(f"{kind}_reminded") or (kind == "review" and state.get("confirmed")):
+            return []
+        milestone = _get_active_milestone(plan)
+        if kind == "checkin":
+            record_checkin_reminded(name, date)
+            return [_build_daily_checkin(entry, milestone, get_archived_for_date(name, date), date)]
+        timeout = reminders.get("confirmation_timeout_minutes", 10)
+        available = quiet_end(reminders, now)
+        record_review_reminded(name, date, available=available, awaiting_delivery=True)
+        return [_build_daily_review(entry, plan, milestone, timeout, date=date,
+                                    available=available.timestamp() if available else None)]
 
     def _check_daily(self, entry: dict, plan: dict) -> list[dict]:
-        """Check and trigger daily check-in / review reminders for one plan.
-
-        Only fires when the current time is within the configured window AND
-        the cooldown period has passed (prevents duplicates on daemon restart).
-        """
         reminders = plan.get("reminders", {})
-        notifications = []
         now = _local_now()
-
-        # Catch up on past unconfirmed reviews (daemon was down)
+        notifications = []
+        if paused(reminders, now):
+            return notifications
         timeout_minutes = reminders.get("confirmation_timeout_minutes", 10)
-        past_results = catch_up_past_timeouts(entry["name"], timeout_minutes)
-        if past_results:
-            notifications.append(_build_daily_timeout(
-                entry, [result["date"] for result in past_results], catch_up=True,
-            ))
-
-        # Atomic checkin cooldown: only one path wins the race
-        should_checkin = False
-        if reminders.get("daily_checkin_enabled", True):
-            chk_time = reminders.get("daily_checkin_time", "08:30")
-            ck_key = f"{entry['name']}:daily_checkin"
-            if _in_time_window(now, chk_time):
-                with _locked_state() as state:
-                    if _should_notify(state, ck_key, "daily_checkin"):
-                        state[ck_key] = {"type": "daily_checkin", "time": _cooldown_now_iso()}
-                        should_checkin = True
-        if should_checkin:
-            today_state = get_today_state(entry["name"])
-            if not today_state.get("checkin_reminded"):
-                record_checkin_reminded(entry["name"])
-                milestone = _get_active_milestone(plan)
-                archived = get_archived_for_date(entry["name"], _today_str())
-                notifications.append(
-                    _build_daily_checkin(entry, plan, milestone, archived)
-                )
-
-        # Atomic review cooldown
-        should_review = False
         if reminders.get("daily_review_enabled", True):
-            rev_time = reminders.get("daily_review_time", "21:30")
-            rv_key = f"{entry['name']}:daily_review"
-            if _in_time_window(now, rev_time):
-                with _locked_state() as state:
-                    if _should_notify(state, rv_key, "daily_review"):
-                        state[rv_key] = {"type": "daily_review", "time": _cooldown_now_iso()}
-                        should_review = True
-        if should_review:
-            today_state = get_today_state(entry["name"])
-            if not today_state.get("review_reminded"):
-                record_review_reminded(entry["name"])
-                milestone = _get_active_milestone(plan)
-                timeout = reminders.get("confirmation_timeout_minutes", 10)
-                notifications.append(
-                    _build_daily_review(entry, plan, milestone, timeout)
-                )
-
-        # The daily state claims each review date once across all timeout paths.
-        review_date = _today_str()
-        if check_review_timeout(entry["name"], timeout_minutes, target_date=review_date):
-            result = auto_mark_incomplete(entry["name"], review_date)
-            if result:
-                notifications.append(_build_daily_timeout(entry, [result["date"]]))
-
+            past = catch_up_past_timeouts(entry["name"], timeout_minutes, plan=plan)
+            if past:
+                notifications.append(_build_daily_timeout(
+                    entry, [result["date"] for result in past], catch_up=True,
+                ))
+        for kind, default in (("checkin", "08:30"), ("review", "21:30")):
+            if reminders.get(f"daily_{kind}_enabled", True):
+                date = _slot_date(now, reminders.get(f"daily_{kind}_time", default))
+                if date:
+                    notifications.extend(self._daily_note(entry, plan, kind, date))
+        date = _today_str()
+        if reminders.get("daily_review_enabled", True) and check_review_timeout(
+            entry["name"], timeout_minutes, target_date=date,
+        ):
+            if auto_mark_incomplete(entry["name"], date):
+                notifications.append(_build_daily_timeout(entry, [date]))
         return notifications
 
 
@@ -690,12 +647,12 @@ def _plan_index_entry(plan_name: str) -> dict | None:
 
 
 def _get_active_milestone(plan: dict) -> dict | None:
-    for m in plan.get("milestones", []):
-        if m["status"] == "in_progress":
-            return m
-    for m in plan.get("milestones", []):
-        if m["status"] == "pending":
-            return m
+    milestones = [m for m in plan.get("milestones", [])
+                  if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("title"), str)]
+    for status in ("in_progress", "pending"):
+        active = next((m for m in milestones if m.get("status") == status), None)
+        if active:
+            return active
     return None
 
 
@@ -703,41 +660,28 @@ def _today_str() -> str:
     return _local_now().strftime("%Y-%m-%d")
 
 
-def _in_time_window(now: datetime, time_str: str, window_hours: int = 3) -> bool:
-    """Check if *now* is within [time_str, time_str + window_hours].
-
-    Handles cross-midnight windows correctly (e.g. 23:00 + 3h wraps to 02:00).
-    """
-    try:
-        parts = time_str.split(":")
-        target_h, target_m = int(parts[0]), int(parts[1])
-        target_minutes = target_h * 60 + target_m
-        now_minutes = now.hour * 60 + now.minute
-        window_minutes = window_hours * 60
-
-        end_minutes = target_minutes + window_minutes
-        if end_minutes < 1440:
-            # Window within same day
-            return target_minutes <= now_minutes < end_minutes
-        else:
-            # Window wraps past midnight
-            end_minutes -= 1440
-            return now_minutes >= target_minutes or now_minutes < end_minutes
-    except (ValueError, IndexError):
-        return False
+def _slot_date(now: datetime, time_str: str) -> str | None:
+    """Return the most recent slot's date while it is within the recovery window."""
+    if not _validate_time_str(time_str):
+        return None
+    hour, minute = map(int, time_str.split(":"))
+    occurrence = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if occurrence > now:
+        occurrence -= timedelta(days=1)
+    if now - occurrence < _RECOVERY_WINDOW:
+        return occurrence.date().isoformat()
+    return None
 
 
 # ── Notification builders ─────────────────────────────────────────
 
-def _build_daily_checkin(entry: dict, plan: dict, milestone: dict | None,
-                         archived: dict | None) -> dict:
-    today = _today_str()
+def _build_daily_checkin(entry: dict, milestone: dict | None, archived: dict | None, date: str) -> dict:
     plan_title = entry.get("title", entry["name"])
     ms_title = milestone["title"] if milestone else ""
     ms_pct = milestone.get("completion_pct", 0) if milestone else 0
 
     parts = [
-        f"[Plan Tracker] ☀ {plan_title} — {today}",
+        f"[Plan Tracker] ☀ {plan_title} — {date}",
         f"当前: {ms_title} ({ms_pct}%)",
     ]
     if archived:
@@ -755,17 +699,20 @@ def _build_daily_checkin(entry: dict, plan: dict, milestone: dict | None,
         "message": msg,
         "type": "daily_checkin",
         "plan_title": plan_title,
+        "event_key": f"{entry['name']}:{date}:daily_checkin",
     }
 
 
 def _build_daily_review(entry: dict, plan: dict, milestone: dict | None,
-                        timeout_minutes: int) -> dict:
+                        timeout_minutes: int, *, date: str, available: float | None) -> dict:
     plan_title = entry.get("title", entry["name"])
     ms_title = f"「{milestone['title']}」" if milestone else ""
+    ident = review_id(entry["name"], date)
 
     msg = (
-        f"[Plan Tracker] 🌙 {plan_title} — 今天进展如何？{ms_title}\n"
-        f"回复: 已完成/部分完成/未完成 ({timeout_minutes}分钟内)"
+        f"[Plan Tracker] 🌙 {plan_title} — {date} 进展如何？{ms_title}\n"
+        f"回复: 已完成/部分完成/未完成 ({timeout_minutes}分钟内)\n"
+        f"日期：{date} · 确认编号 {ident}"
     )
 
     return {
@@ -775,7 +722,9 @@ def _build_daily_review(entry: dict, plan: dict, milestone: dict | None,
         "message": msg,
         "type": "daily_review",
         "plan_title": plan_title,
-        "timeout_minutes": timeout_minutes,
+        "timeout_minutes": timeout_minutes, "available": available,
+        "review_id": ident, "review_date": date,
+        "event_key": f"{entry['name']}:{date}:daily_review",
     }
 
 
@@ -792,6 +741,9 @@ def _build_daily_timeout(entry: dict, dates: list[str], *, catch_up: bool = Fals
         "milestone_title": "",
         "message": f"[Plan Tracker] ⏰ {plan_title} — {detail}",
         "timeout_detail": detail,
+        "event_key": f"{entry['name']}:timeout:{','.join(dates)}",
+        "review_dates": dates,
+        "catch_up": catch_up,
         "type": "daily_timeout",
         "plan_title": plan_title,
     }
@@ -848,6 +800,8 @@ def _build_stale(m, entry):
 
 
 def _build_weekly(entry, plan):
+    from plan_tracker.plan_manager import weekly_activity
+    activity = weekly_activity(plan)
     milestones = plan.get("milestones", [])
     completed = sum(1 for m in milestones if m["status"] == "completed")
     total = len(milestones)
@@ -856,13 +810,16 @@ def _build_weekly(entry, plan):
         "milestone_id": "",
         "milestone_title": "",
         "message": (
-            f"每周提醒：计划「{entry['title']}」总体进度 {entry.get('overall_progress_pct', 0)}%，"
-            f"目标日期 {entry.get('target_end_date', '')}。新的一周，有什么进展？"
+            f"每周回顾：计划「{entry['title']}」加权进度 {activity['progress_pct']}%。\n"
+            f"近 7 天：{activity['checkins']} 次打卡，投入 {activity['hours_spent']} / {activity['hours_target']} 小时。\n"
+            f"里程碑：{completed}/{total} 已完成，目标日期 {entry.get('target_end_date', '')}。"
         ),
         "type": "weekly",
         "plan_title": entry["title"],
         "goal": plan.get("goal", ""),
-        "progress_pct": entry.get("overall_progress_pct", 0),
+        "progress_pct": activity["progress_pct"],
+        "hours_spent": activity["hours_spent"], "hours_target": activity["hours_target"],
+        "checkin_count": activity["checkins"],
         "completed": completed,
         "total": total,
         "target_end_date": entry.get("target_end_date", ""),
@@ -874,11 +831,7 @@ def _build_weekly(entry, plan):
 def _parse_date(date_str):
     """Parse a date string, treating date-only values as end-of-day."""
     try:
-        dt = datetime.fromisoformat(date_str)
-        # If no time component (date only like "2026-12-31"), use end-of-day
-        if len(date_str) == 10 and "T" not in date_str:
-            dt = dt.replace(hour=23, minute=59, second=59)
-        return dt
+        return parse_due_date(date_str)
     except (ValueError, TypeError):
         return None
 
@@ -893,14 +846,8 @@ def _validate_time_str(time_str: str) -> bool:
 
 
 def _is_stale(m):
-    checkins = m.get("checkins", [])
-    if not checkins:
-        return False
-    try:
-        last_dt = datetime.fromisoformat(checkins[-1]["date"]).replace(tzinfo=None)
-        return (_local_now() - last_dt).days > 7
-    except (ValueError, KeyError):
-        return False
+    from plan_tracker.milestone_manager import _is_checkin_stale
+    return _is_checkin_stale(m, now=_local_now().astimezone(timezone.utc))
 
 
 def _is_today(day_name):

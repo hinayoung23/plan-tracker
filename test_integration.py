@@ -87,52 +87,24 @@ def test_concurrent_writes_no_data_loss():
     delete_plan("test-race")
 
 
-# ── Test 2: SmartPoller generation counter works ─────────────────
+def test_single_delivery_claim():
+    """Concurrent consumers must not lease the same record."""
+    _setup_test_env()
+    from plan_tracker.notification_queue import enqueue, claim
+    enqueue("claim-test", "daily_review", "hello")
+    claims = []
+    start = threading.Barrier(8)
 
-def test_smartpoller_generation_counter():
-    """Old threads exit when gen bumps; deliver_lock serializes delivery."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "webhook_receiver",
-        str(Path(__file__).resolve().parent / "scripts" / "webhook_receiver.py"),
-    )
-    mod = importlib.util.module_from_spec(spec)
+    def read():
+        start.wait()
+        claims.append(claim(["mcp"]))
 
-    # Verify the source code has generation counter AND deliver_lock
-    with open(spec.origin) as f:
-        src = f.read()
-
-    assert "self._generation" in src, "Missing generation counter"
-    assert "self._deliver_lock" in src, "Missing deliver_lock"
-    assert "_ensure_running" in src, "Missing _ensure_running"
-
-    # Verify _poll_loop takes generation parameter
-    poll_src = src[src.find("def _poll_loop"):src.find("def ", src.find("def _poll_loop") + 1)]
-    assert "my_generation" in poll_src or "my_gen" in poll_src, \
-        "_poll_loop must receive generation parameter"
-
-    # Verify generation check happens
-    assert "self._generation !=" in src, "Missing generation comparison"
-
-    before_umask = os.umask(0)
-    os.umask(before_umask)
-    spec.loader.exec_module(mod)
-    after_umask = os.umask(0)
-    os.umask(after_umask)
-    assert after_umask == before_umask, "Importing receiver changed process umask"
-    SmartPoller = mod.SmartPoller
-
-    poller = SmartPoller("ch", "tgt")
-    assert hasattr(poller, "_generation"), "SmartPoller missing _generation"
-    assert hasattr(poller, "_deliver_lock"), "SmartPoller missing _deliver_lock"
-    poller._thread = threading.current_thread()
-    generation = poller._generation
-    poller._ensure_running()
-    assert poller._generation == generation, "Wake-up spawned a redundant poller thread"
-
-    assert '"notification", "fetch"' in src
-    assert 'line.startswith("(id: ")' not in src, "Notification IDs are parsed from display text"
-    assert "plan=%s" not in src, "Webhook logs expose plan identifiers"
+    workers = [threading.Thread(target=read) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert len(claims) == 8 and sum(item is not None for item in claims) == 1
 
 
 # ── Test 3: JS plugin registration structure ─────────────────────
@@ -199,7 +171,7 @@ def test_lock_mechanism_consistency():
     # delete_plan must use lock file
     plan_src = (Path(__file__).resolve().parent /
                 "plan_tracker" / "plan_manager.py").read_text()
-    del_src = plan_src[plan_src.find("def delete_plan"):plan_src.find("def ", plan_src.find("def delete_plan") + 1)]
+    del_src = plan_src[plan_src.find("def _delete_plan"):plan_src.find("def get_plan_analysis")]
     assert "_lock_file_path" in del_src or ".lock" in del_src, \
         "delete_plan must use lock file"
 
@@ -226,125 +198,59 @@ def test_crash_safe_write_pattern():
 # ── Test 6: each notification is an independent user message ─────
 
 def test_per_notification_delivery_and_idempotency():
-    """Each queue item is sent/acked alone and transport IDs stay invisible."""
+    """Routes are isolated, transport keys stable, and each item settles independently."""
     import importlib.util
-    import subprocess
+    from types import SimpleNamespace
+    from plan_tracker.routes import chat_routes, route_key, set_chat_route
+    from plan_tracker.notification_queue import enqueue, claim, fetch_all
+    from plan_tracker.plan_manager import create_plan
+    from plan_tracker.storage import modify_plan
 
-    spec = importlib.util.spec_from_file_location(
-        "webhook_receiver_delivery",
-        str(Path(__file__).resolve().parent / "scripts" / "webhook_receiver.py"),
-    )
+    root = Path(_setup_test_env())
+    spec = importlib.util.spec_from_file_location("pt_receiver_it", "scripts/webhook_receiver.py")
     mod = importlib.util.module_from_spec(spec)
+    before = os.umask(0)
+    os.umask(before)
     spec.loader.exec_module(mod)
-    mod._OPENCLAW_BIN = "/usr/local/bin/openclaw"
+    after = os.umask(0)
+    os.umask(after)
+    assert before == after
 
-    notes = [
-        {
-            "id": "111111111111", "type": "daily_checkin",
-            "plan_title": "Plan", "message": "Morning message",
-        },
-        {
-            "id": "222222222222", "type": "daily_review",
-            "plan_title": "Plan", "message": "Evening message",
-        },
-    ]
-
-    def exercise(fail_send_indexes=()):
-        payloads, acked = [], []
-
-        def fake_run(command, **kwargs):
-            if command[-2:] == ["notification", "fetch"]:
-                return subprocess.CompletedProcess(
-                    command, 0,
-                    json.dumps({"success": True, "notifications": notes}), "",
-                )
-            if command[-1] == "plan-tracker-deliver":
-                payloads.append(json.loads(kwargs["input"]))
-                index = len(payloads) - 1
-                return subprocess.CompletedProcess(
-                    command, 7 if index in fail_send_indexes else 0, "", "",
-                )
-            if command[-2] == "ack":
-                acked.append(command[-1])
-                return subprocess.CompletedProcess(command, 0, "", "")
-            raise AssertionError(f"unexpected command: {command}")
-
-        original_run = mod.subprocess.run
-        original_delivery = mod._run_delivery
-        mod.subprocess.run = fake_run
-        mod._run_delivery = lambda payload: fake_run(["openclaw", "plan-tracker-deliver"], input=payload)
-        try:
-            result = mod._deliver_pending("qqbot", "private-target", "planning")
-        finally:
-            mod.subprocess.run = original_run
-            mod._run_delivery = original_delivery
-        return result, payloads, acked
-
-    result, payloads, acked = exercise()
-    assert result is mod.DELIVERY_OK
-    assert len(payloads) == 2, "Notifications were combined into one user message"
-    assert acked == ["111111111111", "222222222222"], \
-        "Notifications were not acknowledged individually"
-    assert payloads[0]["idempotencyKey"] == mod._idempotency_key("111111111111")
-    assert payloads[1]["idempotencyKey"] == mod._idempotency_key("222222222222")
-    assert payloads[0]["idempotencyKey"] != payloads[1]["idempotencyKey"]
-    for payload in payloads:
-        assert payload["agentId"] == "planning"
-        assert "(id:" not in payload["message"]
-        assert "111111111111" not in payload["message"]
-        assert "222222222222" not in payload["message"]
-
-    old_disable = logging.root.manager.disable
-    logging.disable(logging.CRITICAL)
-    try:
-        result, payloads, acked = exercise(fail_send_indexes={0})
-    finally:
-        logging.disable(old_disable)
-    assert result is mod.DELIVERY_FAIL
-    assert len(payloads) == 1, "Failed transport did not stop the batch"
-    assert acked == [], "A failed notification was acknowledged"
+    create_plan("planning", "Test", "Test", "2099-01-01")
+    modify_plan("planning", lambda p: p["reminders"].update(notification_routes=["main-chat", "other-chat"]))
+    set_chat_route(root, "main-chat", {"channel": "qqbot", "to": "fake-main", "agentId": "planning"})
+    set_chat_route(root, "other-chat", {"channel": "qqbot", "to": "fake-other"})
+    main, other = chat_routes(root).values()
+    enqueue("planning", "daily_review", "MCP only")
+    first = enqueue("planning", "daily_review", "first message", destination=main, event_key="first")
+    assert enqueue("planning", "daily_review", "first message", destination=main, event_key="first") == first
+    second = enqueue("planning", "daily_checkin", "second message", destination=other, event_key="second")
+    calls = []
+    pipe = SimpleNamespace(send=lambda data: calls.append(data) or (
+        {"ok": False, "code": "INVALID_REQUEST"} if data["target"] == "fake-main" else {"ok": True}
+    ))
+    for route in (main, other):
+        mod.deliver_one(claim([route_key(route)]), pipe, root)
+    assert len(calls) == 2 and len(fetch_all()) == 1
+    assert calls[0]["idempotencyKey"] == mod._idempotency_key(first)
+    assert calls[1]["idempotencyKey"] == mod._idempotency_key(second)
+    assert calls[0]["agentId"] == "planning" and first not in calls[0]["message"]
+    assert [note["message"] for note in fetch_all()] == ["MCP only"]
 
 
-# ── Test 7: Tri-state backoff logic ──────────────────────────────
-
-def test_tri_state_backoff():
-    """Execute the real poll loop for empty and failure results."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "webhook_receiver_tri_state",
-        str(Path(__file__).resolve().parent / "scripts" / "webhook_receiver.py"),
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    old_backoff, old_deliver = mod._BACKOFF_SEQUENCE, mod._deliver_pending
-    mod._FAILURE_BACKOFF_SEQUENCE = [0.001, 0.002]
-    mod._BACKOFF_SEQUENCE = [0.001, 0.002]
-    try:
-        empty_calls = []
-        mod._deliver_pending = lambda _channel, _to, _agent_id: (
-            empty_calls.append(1) or mod.DELIVERY_EMPTY
-        )
-        empty_poller = mod.SmartPoller("channel", "target")
-        empty_poller._generation = 1
-        empty_poller._poll_loop(1)
-        assert empty_calls, "EMPTY branch did not poll"
-
-        fail_calls = []
-        fail_poller = mod.SmartPoller("channel", "target")
-        fail_poller._generation = 1
-
-        def fail_then_supersede(_channel, _to, _agent_id):
-            fail_calls.append(1)
-            if len(fail_calls) == 3:
-                fail_poller._generation = 2
-            return mod.DELIVERY_FAIL
-
-        mod._deliver_pending = fail_then_supersede
-        fail_poller._poll_loop(1)
-        assert len(fail_calls) == 3, "FAIL branch stopped instead of retrying"
-    finally:
-        mod._BACKOFF_SEQUENCE = old_backoff
-        mod._deliver_pending = old_deliver
+def test_delivery_backoff():
+    _setup_test_env()
+    from plan_tracker.notification_queue import claim, enqueue, settle, next_attempt
+    enqueue("backoff", "test", "test")
+    now = time.time() + 1
+    for interval in (30, 60, 120, 240, 480, 600, 3600, 3600):
+        note = claim(["mcp"], now=now)
+        assert settle(note, now=now, error="transport_unavailable")
+        assert next_attempt(["mcp"]) == now + interval
+        assert claim(["mcp"], now=now + interval - 1) is None
+        now += interval
+    assert settle(claim(["mcp"], now=now), now=now)
+    assert next_attempt(["mcp"]) is None
 
 
 def test_index_cache_self_heals_after_refresh_failure():
@@ -396,9 +302,12 @@ def test_delete_missing_body_cleans_orphans():
 
     assert delete_plan("gone-plan") is True
     assert storage.load_index()["plans"] == []
-    assert "gone-plan" not in json.loads(daily.STATE_FILE.read_text())
-    assert json.loads(queue.QUEUE_FILE.read_text())["queue"] == []
-    assert json.loads(reminder.STATE_FILE.read_text()) == {}
+    assert "gone-plan" not in daily._load_state()
+    assert queue.fetch_all() == []
+    with reminder._locked_state() as state:
+        assert state == {}
+    assert "gone-plan" in json.loads(daily.STATE_FILE.read_text()), "Legacy snapshot was modified"
+    assert json.loads(queue.QUEUE_FILE.read_text())["queue"][0]["id"] == "orphan"
 
 
 def test_delete_reports_partial_cleanup_failure():
@@ -568,7 +477,7 @@ def test_setup_cli_has_no_secret_argv_options():
         }}},
     }))
     os.chmod(openclaw_config, 0o644)
-    with contextlib.redirect_stdout(io.StringIO()):
+    with contextlib.redirect_stdout(io.StringIO()), patch.object(cli.shutil, "which", return_value=None):
         assert cli._add_mcp_server_to_config(openclaw_config) is True
     updated = json.loads(openclaw_config.read_text())["mcp"]["servers"]["plan-tracker"]
     assert updated["command"] == cli._runtime_python()
@@ -681,42 +590,24 @@ def test_macos_daemon_deployment_uses_launchd():
         "macOS launchd branch must run before the direct subprocess fallback"
 
 
-def test_pending_queue_gets_webhook_wakeup_retry():
-    """A recovered daemon must wake the receiver for notifications already queued."""
-    _setup_test_env()
-    import plan_tracker.reminder as reminder
-    import plan_tracker.storage as storage
-    from plan_tracker.notification_queue import enqueue
-    from plan_tracker.plan_manager import create_plan, delete_plan
+def test_wakeup_has_no_notification_body():
+    from types import SimpleNamespace
+    from plan_tracker.routes import wake_key
+    from plan_tracker.notification import webhook_channel as channel
 
-    create_plan("wake-retry", "Wake Retry", "Test", "2026-12-31")
-
-    def configure(plan):
-        plan["reminders"] = {
-            "enabled": True,
-            "notification_channels": ["mcp", "webhook"],
-            "webhook": {"url": "http://127.0.0.1:9876"},
-        }
-
-    storage.modify_plan_and_index("wake-retry", configure)
-    enqueue("wake-retry", "daily_review", "private message", "Private title")
-
-    calls = []
-    original_send = reminder.WebhookChannel.send
-    reminder.WebhookChannel.send = (
-        lambda self, message, plan_name, milestone_title, milestone_id:
-        calls.append((self.config["url"], message, plan_name)) or True
-    )
-    try:
-        reminder.ReminderEngine()._wake_pending_notifications()
-    finally:
-        reminder.WebhookChannel.send = original_send
-        delete_plan("wake-retry")
-
-    assert len(calls) == 1, "Pending queue did not trigger exactly one endpoint wake-up"
-    assert calls[0][0] == "http://127.0.0.1:9876"
-    assert calls[0][1]["message"] == "", "Queue wake-up exposed notification content"
-    assert calls[0][2] == "__queue__", "Queue wake-up exposed a plan identifier"
+    root = Path(_setup_test_env())
+    wake_key(root, create=True)
+    response = contextlib.nullcontext(SimpleNamespace(status=202))
+    with patch.object(channel, "DATA_DIR", root), patch.object(channel._DIRECT_OPENER, "open", return_value=response) as request:
+        success = channel.WebhookChannel({"url": "http://127.0.0.1:9876"}).send(
+            "private body", "private plan", "private milestone", "private id",
+        )
+        assert success
+        sent = request.call_args.args[0]
+        assert sent.full_url.endswith("/wake") and sent.data == b""
+        assert "private" not in str(sent.headers)
+        assert "X-plan-tracker-signature" in sent.headers
+    assert not channel.WebhookChannel({"url": "https://example.invalid"}).send()
 
 
 def test_review_timeout_uses_recorded_deadline_after_schedule_reload():
@@ -745,13 +636,17 @@ def test_review_timeout_uses_recorded_deadline_after_schedule_reload():
             engine._scheduler = sched.scheduler(lambda: now.timestamp(), lambda _: None)
             with patch.object(engine, "_dispatch") as dispatch:
                 engine._fire_daily_review(name)
-                events = [e for e in engine._scheduler.queue if e.action == engine._fire_review_timeout]
-                assert [(e.time, e.argument) for e in events] == [(deadline.timestamp(), (name, review_date))]
+                events = [e for e in engine._scheduler.queue if e.argument[0] == engine._fire_review_timeout]
+                assert events == [], "A pending delivery must not start a confirmation window"
+                daily_tracker.record_review_delivery(name, review_date, now.astimezone(timezone.utc))
+                engine._schedule_all_events()
+                events = [e for e in engine._scheduler.queue if e.argument[0] == engine._fire_review_timeout]
+                assert [(e.time, e.argument[1]) for e in events] == [(deadline.timestamp(), (name, review_date))]
 
                 now = deadline.replace(microsecond=0)
                 engine._schedule_all_events()
-                events = [e for e in engine._scheduler.queue if e.action == engine._fire_review_timeout]
-                assert [(e.time, e.argument) for e in events] == [(deadline.timestamp(), (name, review_date))]
+                events = [e for e in engine._scheduler.queue if e.argument[0] == engine._fire_review_timeout]
+                assert [(e.time, e.argument[1]) for e in events] == [(deadline.timestamp(), (name, review_date))]
 
                 engine._scheduler.run(blocking=False)
                 assert dispatch.call_count == 1, "Timed out before the recorded deadline"
@@ -794,7 +689,7 @@ def test_startup_timeout_catchup_batches_dates_and_preserves_today_timeout():
             state[f"{name}:daily_timeout"] = {"type": "daily_timeout", "time": now.isoformat()}
 
         now = datetime(2026, 11, 13, 9, 45)
-        with patch.object(reminder, "_in_time_window", return_value=False):
+        with patch.object(reminder, "_slot_date", return_value=None):
             note, = engine._check_daily(entry, plan)
             email = EmailChannel()._format_notification(note, "test")
             for message in (note["message"], email):
@@ -817,12 +712,12 @@ def test_startup_timeout_catchup_batches_dates_and_preserves_today_timeout():
 if __name__ == "__main__":
     tests = [
         ("concurrent_writes_no_data_loss", test_concurrent_writes_no_data_loss),
-        ("smartpoller_generation_counter", test_smartpoller_generation_counter),
+        ("single_delivery_claim", test_single_delivery_claim),
         ("js_plugin_registration_structure", test_js_plugin_registration_structure),
         ("lock_mechanism_consistency", test_lock_mechanism_consistency),
         ("crash_safe_write_pattern", test_crash_safe_write_pattern),
         ("per_notification_delivery", test_per_notification_delivery_and_idempotency),
-        ("tri_state_backoff", test_tri_state_backoff),
+        ("delivery_backoff", test_delivery_backoff),
         ("index_cache_self_heals", test_index_cache_self_heals_after_refresh_failure),
         ("delete_missing_body_cleans_orphans", test_delete_missing_body_cleans_orphans),
         ("delete_partial_failure", test_delete_reports_partial_cleanup_failure),
@@ -831,7 +726,7 @@ if __name__ == "__main__":
         ("setup_cli_privacy", test_setup_cli_has_no_secret_argv_options),
         ("launchd_failure_reporting", test_launchd_reload_reports_bootstrap_failure),
         ("macos_launchd_daemon", test_macos_daemon_deployment_uses_launchd),
-        ("pending_queue_wakeup", test_pending_queue_gets_webhook_wakeup_retry),
+        ("wakeup_without_body", test_wakeup_has_no_notification_body),
         ("recorded_review_deadline", test_review_timeout_uses_recorded_deadline_after_schedule_reload),
         ("startup_timeout_catchup", test_startup_timeout_catchup_batches_dates_and_preserves_today_timeout),
     ]

@@ -19,7 +19,14 @@ _VALID_PLAN_NAME = re.compile(r'^[a-z][a-z0-9]*(-[a-z0-9]+)*$')
 _MAX_NAME_LEN = 64
 
 # Sensitive keys that must never be returned to AI context
-_SENSITIVE_KEYS = {"api_secret"}
+_SENSITIVE_KEYS = {"api_secret", "api_key_id", "recipient", "credential_ref", "request_fingerprint", "legacy_checkins"}
+_PUBLIC_ENDPOINTS = {"webhook": {"url": "http://127.0.0.1:9876"},
+                     "email": {"api_url": "https://mail.tempbox.cn/api/send-email"}}
+_SYSTEM_FILES = {
+    "plan-index.json", "notification_queue.json", "daily_state.json", "scheduler-history.json",
+    ".reminder_state.json", "webhook_delivery.json", "notification-routes.json",
+    "mail-credentials.json", "webhook-wake.json", "runtime-health.json", "delivery-health.json",
+}
 
 
 def validate_plan_name(name: str) -> None:
@@ -30,8 +37,23 @@ def validate_plan_name(name: str) -> None:
         raise ValueError(f"Plan name too long (max {_MAX_NAME_LEN})")
     if ".." in name or "/" in name or "\\" in name:
         raise ValueError("Plan name must not contain path separators")
-    if not _VALID_PLAN_NAME.match(name):
+    if not _VALID_PLAN_NAME.fullmatch(name):
         raise ValueError("Plan name must be kebab-case alphanumeric (e.g. my-plan)")
+    if f"{name}.json" in _SYSTEM_FILES:
+        raise ValueError("Plan name is reserved for internal configuration")
+
+
+def parse_due_date(value: str) -> datetime:
+    """Return an aware deadline, interpreting date-only input as local end of day."""
+    if not isinstance(value, str):
+        raise ValueError("target date must be an ISO date or timestamp")
+    try:
+        result = datetime.fromisoformat(value)
+        if len(value) == 10:
+            result = result.replace(hour=23, minute=59, second=59)
+        return result.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        raise ValueError("target date must be an ISO date or timestamp") from None
 
 
 def sanitize_plan(plan: dict) -> dict:
@@ -43,10 +65,12 @@ def sanitize_plan(plan: dict) -> dict:
     if not plan:
         return plan
 
-    def _sanitize(value):
+    def _sanitize(value, section=None):
         if isinstance(value, dict):
+            endpoints = _PUBLIC_ENDPOINTS.get(section, {})
             return {
-                key: "***" if key in _SENSITIVE_KEYS else _sanitize(item)
+                key: "***" if key in _SENSITIVE_KEYS or (key in endpoints and item != endpoints[key])
+                else _sanitize(item, key)
                 for key, item in value.items()
             }
         if isinstance(value, list):
@@ -90,11 +114,6 @@ def _ensure_data_dir() -> None:
     os.chmod(DATA_DIR, 0o700)
 
 
-# Establish the privacy boundary once for every CLI/MCP process.  Individual
-# writers still call this helper in case the directory is removed at runtime.
-_ensure_data_dir()
-
-
 def load_index() -> dict:
     """Return an index rebuilt from authoritative plan files.
 
@@ -119,6 +138,7 @@ def load_index() -> dict:
             cached = None
         if (
             isinstance(cached, dict)
+            and cached.get("_index_version") == 2
             and cached.get("_source_signature") == _plan_source_signature()
             and isinstance(cached.get("plans"), list)
         ):
@@ -135,6 +155,7 @@ def load_index() -> dict:
         signature = _plan_source_signature()
         if (
             isinstance(cached, dict)
+            and cached.get("_index_version") == 2
             and cached.get("_source_signature") == signature
             and isinstance(cached.get("plans"), list)
         ):
@@ -162,12 +183,17 @@ def plan_path(plan_name: str) -> Path:
     return DATA_DIR / f"{plan_name}.json"
 
 
+def _is_plan_document(plan, name: str) -> bool:
+    return (isinstance(plan, dict) and plan.get("name") == name and isinstance(plan.get("milestones"), list)
+            and isinstance(plan.get("reminders", {}), dict))
+
+
 def load_plan(plan_name: str) -> dict | None:
     """Load a single plan with shared read lock, return None if not found."""
     validate_plan_name(plan_name)
     _ensure_data_dir()
     path = DATA_DIR / f"{plan_name}.json"
-    if not path.exists():
+    if not path.is_file() or path.is_symlink():
         return None
     # Use lock file for consistent locking (avoids inode-staleness with
     # _atomic_write's rename in modify_plan_and_index).
@@ -179,7 +205,8 @@ def load_plan(plan_name: str) -> dict | None:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_SH)
         try:
-            return json.loads(path.read_bytes())
+            plan = json.loads(path.read_bytes())
+            return plan if _is_plan_document(plan, plan_name) else None
         except (json.JSONDecodeError, FileNotFoundError):
             return None
     finally:
@@ -218,9 +245,11 @@ def modify_plan(plan_name: str, modifier_fn) -> dict | None:
     validate_plan_name(plan_name)
     _ensure_data_dir()
     path = DATA_DIR / f"{plan_name}.json"
+    if path.is_symlink():
+        raise ValueError("plan data must be a regular file")
     try:
         with LockedFile(path, default=None) as current:
-            if current is None:
+            if not _is_plan_document(current, plan_name):
                 raise ValueError(f"Plan '{plan_name}' not found")
             current["updated_at"] = datetime.now(timezone.utc).isoformat()
             modifier_fn(current)
@@ -251,6 +280,8 @@ def modify_plan_and_index(plan_name: str, modifier_fn,
         fcntl.flock(plan_lock_fd, fcntl.LOCK_EX)
 
         # Read plan (fresh open each time to get latest inode)
+        if plan_path.is_symlink():
+            raise ValueError("plan data must be a regular file")
         try:
             plan_data = plan_path.read_bytes()
             plan = json.loads(plan_data) if plan_data else {}
@@ -265,6 +296,8 @@ def modify_plan_and_index(plan_name: str, modifier_fn,
             else:
                 raise ValueError(f"Plan '{plan_name}' data is corrupted")
 
+        if not isinstance(plan, dict) or (plan and not _is_plan_document(plan, plan_name)):
+            raise ValueError(f"Plan '{plan_name}' data is invalid")
         plan["updated_at"] = datetime.now(timezone.utc).isoformat()
         modifier_fn(plan)
 
@@ -273,12 +306,27 @@ def modify_plan_and_index(plan_name: str, modifier_fn,
         idx_lock_fd = os.open(idx_lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(idx_lock_fd, fcntl.LOCK_EX)
-            # Commit the authoritative body first.
-            _atomic_write(plan_path, plan)
-            # Refresh the derived cache best-effort.  Cache failure must not
-            # turn a successfully committed body update into a false failure.
             try:
-                _atomic_write(INDEX_FILE, _rebuild_index())
+                cached = json.loads(INDEX_FILE.read_bytes())
+            except (OSError, ValueError):
+                cached = None
+            reusable = (
+                isinstance(cached, dict) and isinstance(cached.get("plans"), list)
+                and cached.get("_index_version") == 2
+            and cached.get("_source_signature") == _plan_source_signature()
+            )
+            # Compute the derived entry before committing the authoritative body.
+            if reusable:
+                _do_update_index_entry(plan_name, plan, cached)
+                cached["plans"].sort(key=lambda item: item["name"])
+            _atomic_write(plan_path, plan)
+            # Refresh only the modified plan when the other source files still match.
+            try:
+                if reusable:
+                    cached["_source_signature"] = _plan_source_signature()
+                else:
+                    cached = _rebuild_index()
+                _atomic_write(INDEX_FILE, cached)
             except OSError:
                 logger.warning(
                     "Plan committed but derived index cache refresh failed for %s",
@@ -355,10 +403,10 @@ def _rebuild_index() -> dict:
     (have 'name' and 'milestones' fields matching the filename).
     System files (daily_state, notification_queue, etc.) are excluded.
     """
-    result: dict = {"plans": []}
+    result: dict = {"plans": [], "_index_version": 2}
     try:
         for path in sorted(DATA_DIR.glob("*.json")):
-            if path.name in _SYSTEM_FILES:
+            if path.name in _SYSTEM_FILES or path.is_symlink():
                 continue
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -366,7 +414,7 @@ def _rebuild_index() -> dict:
             except (json.JSONDecodeError, OSError):
                 continue
             # Validate: must be a dict with matching name field
-            if not isinstance(plan, dict):
+            if not _is_plan_document(plan, path.stem):
                 continue
             name = plan.get("name", "")
             if not name or not isinstance(name, str):
@@ -386,7 +434,7 @@ def _rebuild_index() -> dict:
                 "target_end_date": plan.get("target_end_date", ""),
                 "total_milestones": total,
                 "completed_milestones": completed,
-                "overall_progress_pct": round(completed / total * 100) if total else 0,
+                "overall_progress_pct": weighted_progress(milestones),
                 "status": _compute_plan_status(plan),
                 "updated_at": plan.get("updated_at", ""),
             })
@@ -394,12 +442,6 @@ def _rebuild_index() -> dict:
         pass
     result["_source_signature"] = _plan_source_signature()
     return result
-
-
-_SYSTEM_FILES = {
-    "plan-index.json", "notification_queue.json", "daily_state.json",
-    ".reminder_state.json", "webhook_delivery.json",
-}
 
 
 def _plan_source_signature() -> str:
@@ -424,12 +466,29 @@ def _plan_source_signature() -> str:
     return digest.hexdigest()
 
 
+def weighted_progress(milestones: list[dict]) -> int:
+    def number(value, upper, default):
+        if type(value) in (int, float) and 0 <= value <= upper:
+            return value
+        return default
+
+    total, progress = 0, 0
+    for item in milestones:
+        if not isinstance(item, dict):
+            continue
+        weight = number(item.get("effort_hours_estimate"), 1e12, 1) or 1
+        pct = 100 if item.get("status") == "completed" else number(item.get("completion_pct"), 100, 0)
+        total += weight
+        progress += weight * pct
+    return round(progress / total) if total else 0
+
+
 def _do_update_index_entry(plan_name: str, plan: dict, index: dict) -> None:
     """Update index entry in-place (index lock held by caller)."""
     milestones = plan.get("milestones", [])
-    completed = sum(1 for m in milestones if m["status"] == "completed")
+    completed = sum(1 for m in milestones if isinstance(m, dict) and m.get("status") == "completed")
     total = len(milestones)
-    overall = round(completed / total * 100) if total else 0
+    overall = weighted_progress(milestones)
     now = datetime.now(timezone.utc).isoformat()
     entry = {
         "name": plan_name,
@@ -453,10 +512,18 @@ def delete_plan_file(plan_name: str) -> bool:
     """Delete a plan file, return True if deleted."""
     validate_plan_name(plan_name)
     path = DATA_DIR / f"{plan_name}.json"
-    if path.exists():
-        path.unlink()
-        return True
-    return False
+    if path.is_symlink():
+        raise ValueError("plan data must be a regular file")
+    try:
+        value = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return False
+    except (ValueError, UnicodeError):
+        raise ValueError("plan file does not contain a valid plan") from None
+    if not _is_plan_document(value, plan_name):
+        raise ValueError("plan file does not contain a valid plan")
+    path.unlink()
+    return True
 
 
 def update_index_entry(plan_name: str, plan: dict) -> None:
@@ -465,7 +532,7 @@ def update_index_entry(plan_name: str, plan: dict) -> None:
     milestones = plan.get("milestones", [])
     completed = sum(1 for m in milestones if m["status"] == "completed")
     total = len(milestones)
-    overall = round(completed / total * 100) if total else 0
+    overall = weighted_progress(milestones)
     now = datetime.now(timezone.utc).isoformat()
 
     entry = {
@@ -501,26 +568,26 @@ def _compute_plan_status(plan: dict) -> str:
 
     Single source of truth — used by both the index and plan_analysis.
     """
-    milestones = plan.get("milestones", [])
+    milestones = [m for m in plan.get("milestones", []) if isinstance(m, dict)]
     if not milestones:
         return "paused"
-    completed = sum(1 for m in milestones if m["status"] == "completed")
+    completed = sum(1 for m in milestones if m.get("status") == "completed")
     if completed == len(milestones):
         return "completed"
-    blocked = any(m["status"] == "blocked" for m in milestones)
-    in_progress = any(m["status"] == "in_progress" for m in milestones)
+    blocked = any(m.get("status") == "blocked" for m in milestones)
+    in_progress = any(m.get("status") == "in_progress" for m in milestones)
     if blocked and not in_progress:
         return "paused"
     if blocked:
         return "behind"
-    past_due = any(
-        m["status"] in ("in_progress", "pending")
-        and m.get("target_date", "")
-        and m["target_date"] < datetime.now().strftime("%Y-%m-%d")
-        for m in milestones
-    )
     if not in_progress and completed < len(milestones):
         return "paused"
-    if past_due:
-        return "behind"
+    now = datetime.now(timezone.utc)
+    for milestone in milestones:
+        if milestone.get("status") in ("in_progress", "pending"):
+            try:
+                if parse_due_date(milestone.get("target_date")) < now:
+                    return "behind"
+            except ValueError:
+                continue
     return "on_track"

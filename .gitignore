@@ -43,3 +43,6 @@ data/.reschedule_needed
 data/*.lock
 data/*.tmp-*
 *.tmp
+
+# Private runtime database and sidecars
+data/runtime.sqlite3*

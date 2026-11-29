@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "plan-tracker"
-version = "2.14.2"
+version = "2.15.0"
 description = "MCP Server for long-term plan tracking with milestone management, daily reminders, and standalone daemon"
 readme = "README.md"
 license = { text = "MIT" }
@@ -22,7 +22,7 @@ classifiers = [
     "Topic :: Office/Business :: Scheduling",
 ]
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=1.30,<2",
 ]
 
 [project.scripts]
@@ -50,6 +50,8 @@ include = [
     "src/**",
     "data/.gitkeep",
     "README.md",
+    "README.en.md",
+    "IMPLEMENTATION.md",
     "LICENSE",
     "openclaw.plugin.json",
     "package.json",

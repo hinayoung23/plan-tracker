@@ -4,8 +4,9 @@ Validates plan structure, manages plan index, delegates milestone operations.
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from plan_tracker.runtime_state import transaction
 from plan_tracker.storage import (
     DATA_DIR,
     INDEX_FILE,
@@ -18,8 +19,10 @@ from plan_tracker.storage import (
     remove_index_entry,
     load_index,
     validate_plan_name,
+    parse_due_date,
     sanitize_plan,
     _compute_plan_status,
+    weighted_progress,
 )
 
 CATEGORIES = ("learning", "project", "fitness", "reading", "custom")
@@ -54,6 +57,7 @@ def create_plan(
         raise ValueError(f"Category must be one of: {CATEGORIES}")
     if weekly_hours_target < 0:
         raise ValueError("weekly_hours_target must be >= 0")
+    parse_due_date(target_end_date)
 
     now = datetime.now(timezone.utc).isoformat()
 
@@ -100,49 +104,41 @@ def create_plan(
             raise ValueError(f"Plan '{name}' already exists")
         plan.update(plan_data)
 
-    plan = modify_plan_and_index(name, _populate, create=True)
+    with transaction(DATA_DIR) as db:
+        if not plan_path(name).exists():
+            from plan_tracker import daily_tracker, notification_queue, reminder
+            if notification_queue.QUEUE_FILE.exists() or db.execute(
+                "SELECT 1 FROM delivery WHERE plan_name=? LIMIT 1", (name,),
+            ).fetchone():
+                notification_queue.remove_for_plan(name)
+            if daily_tracker.STATE_FILE.exists() or db.execute(
+                "SELECT 1 FROM daily_plan WHERE plan_name=? UNION ALL SELECT 1 FROM documents WHERE name=? LIMIT 1",
+                (name, daily_tracker.STATE_FILE.name),
+            ).fetchone():
+                daily_tracker.remove_for_plan(name)
+            if reminder.STATE_FILE.exists() or db.execute(
+                "SELECT 1 FROM documents WHERE name=?", (reminder.STATE_FILE.name,),
+            ).fetchone():
+                reminder.remove_plan_state(name)
+        plan = modify_plan_and_index(name, _populate, create=True)
     _reschedule()
     return sanitize_plan(plan)
 
 
 def _init_milestones(raw: list[dict]) -> list[dict]:
     """Validate and initialize milestone list with defaults."""
-    # Validate basic fields first
-    for i, m in enumerate(raw):
-        if not m.get("title"):
-            raise ValueError(f"Milestone {i+1} must have a title")
-        if not m.get("target_date"):
-            raise ValueError(f"Milestone '{m['title']}' must have a target_date")
-        effort = m.get("effort_hours_estimate", 0)
-        if not isinstance(effort, (int, float)) or effort < 0:
-            raise ValueError(f"Milestone '{m['title']}' effort_hours_estimate must be >= 0")
-        if m.get("status", "pending") not in VALID_STATUSES:
-            raise ValueError(f"Invalid milestone status: {m.get('status')}")
+    from plan_tracker.milestone_manager import initialize_milestone, validate_milestone_fields
 
     # Assign IDs, checking for collisions between auto-generated and explicit
     all_ids = set()
     result = []
     for i, m in enumerate(raw):
-        if "id" in m:
-            mid = m["id"]
-            if not isinstance(mid, str):
-                raise ValueError(f"Milestone ID must be a string, got {type(mid).__name__}: {mid!r}")
-        else:
-            mid = f"ms-{i + 1:03d}"
-            m["id"] = mid
+        validate_milestone_fields(m, initial=True, allow_id=True)
+        mid = m.get("id", f"ms-{i + 1:03d}")
         if mid in all_ids:
             raise ValueError(f"Duplicate milestone ID '{mid}' is not allowed")
         all_ids.add(mid)
-        m.setdefault("status", "pending")
-        m.setdefault("order", i + 1)
-        m.setdefault("description", "")
-        m.setdefault("actual_date", None)
-        m.setdefault("completion_pct", 0)
-        m.setdefault("effort_hours_estimate", int(m.get("effort_hours_estimate", 0)))
-        m.setdefault("effort_hours_actual", None)
-        m.setdefault("notes", "")
-        m.setdefault("checkins", [])
-        result.append(m)
+        result.append(initialize_milestone(m, mid, i + 1))
     return result
 
 
@@ -161,6 +157,8 @@ def list_plans() -> list[dict]:
 def update_plan(plan_name: str, updates: dict) -> dict:
     """Update top-level plan fields (atomic)."""
     validate_plan_name(plan_name)
+    if "target_end_date" in updates:
+        parse_due_date(updates["target_end_date"])
     for key in updates:
         if key == "category" and updates[key] not in CATEGORIES:
             raise ValueError(f"Invalid category: {updates[key]}")
@@ -186,6 +184,14 @@ def delete_plan(plan_name: str) -> bool:
     allowing a retry to finish a deletion interrupted by a crash.
     """
     validate_plan_name(plan_name)
+    with transaction(DATA_DIR):
+        deleted = _delete_plan(plan_name)
+    if deleted:
+        _reschedule()
+    return deleted
+
+
+def _delete_plan(plan_name: str) -> bool:
     import logging, fcntl
     _log = logging.getLogger("plan_tracker.plan_manager")
     from plan_tracker.storage import _lock_file_path
@@ -241,8 +247,6 @@ def delete_plan(plan_name: str) -> bool:
         cleanup_errors.append("reminder state")
         _log.exception("Failed to clean reminder state for %s", plan_name)
 
-    if existed or index_had_entry or cleaned or cleanup_errors:
-        _reschedule()
     if cleanup_errors:
         failed = ", ".join(cleanup_errors)
         raise RuntimeError(
@@ -255,37 +259,40 @@ def delete_plan(plan_name: str) -> bool:
 
 def get_plan_analysis(plan_name: str) -> dict:
     """Compute statistics for a plan: pace, deviation, trends."""
+    from plan_tracker.milestone_manager import _history, _hours
+
     validate_plan_name(plan_name)
     plan = load_plan(plan_name)
     if plan is None:
         raise ValueError(f"Plan '{plan_name}' not found")
 
-    milestones = plan.get("milestones", [])
+    milestones = [item for item in plan.get("milestones", []) if isinstance(item, dict)]
     now = datetime.now(timezone.utc)
 
-    total_est = sum(m.get("effort_hours_estimate", 0) for m in milestones)
+    total_est = sum(_hours(m.get("effort_hours_estimate")) for m in milestones)
     total_actual = sum(
-        m.get("effort_hours_actual", 0)
+        _hours(m.get("effort_hours_actual"))
         for m in milestones
         if m.get("effort_hours_actual") is not None
     )
 
-    completed = [m for m in milestones if m["status"] == "completed"]
-    in_progress = [m for m in milestones if m["status"] == "in_progress"]
-    pending = [m for m in milestones if m["status"] == "pending"]
-    blocked = [m for m in milestones if m["status"] == "blocked"]
+    completed = [m for m in milestones if m.get("status") == "completed"]
+    in_progress = [m for m in milestones if m.get("status") == "in_progress"]
+    pending = [m for m in milestones if m.get("status") == "pending"]
+    blocked = [m for m in milestones if m.get("status") == "blocked"]
 
     paces = []
     for m in completed:
-        if m.get("effort_hours_estimate") and m.get("effort_hours_actual"):
-            paces.append(m["effort_hours_actual"] / m["effort_hours_estimate"])
+        estimate, actual = _hours(m.get("effort_hours_estimate")), _hours(m.get("effort_hours_actual"))
+        if estimate and actual:
+            paces.append(actual / estimate)
 
     avg_pace = round(sum(paces) / len(paces), 2) if paces else 1.0
 
     remaining_est = sum(
-        m.get("effort_hours_estimate", 0)
+        _hours(m.get("effort_hours_estimate"))
         for m in milestones
-        if m["status"] != "completed"
+        if m.get("status") != "completed"
     )
     adjusted_remaining = round(remaining_est * avg_pace, 1)
 
@@ -295,9 +302,7 @@ def get_plan_analysis(plan_name: str) -> dict:
     days_elapsed = 0
     if target:
         try:
-            target_date = datetime.fromisoformat(target).replace(tzinfo=timezone.utc)
-            # Interpret target_end_date as end-of-day (23:59:59)
-            target_date = target_date.replace(hour=23, minute=59, second=59)
+            target_date = parse_due_date(target)
             created = datetime.fromisoformat(plan["created_at"])
             days_total = max((target_date - created).days, 1)
             days_remaining = max((target_date - now).days, 0)
@@ -306,13 +311,15 @@ def get_plan_analysis(plan_name: str) -> dict:
             pass
 
     time_elapsed_pct = round(days_elapsed / days_total * 100) if days_total else 0
-    progress_pct = round(len(completed) / max(len(milestones), 1) * 100)
+    progress_pct = weighted_progress(milestones)
 
-    morale_trend = []
-    for m in milestones:
-        for c in m.get("checkins", []):
-            if c.get("morale"):
-                morale_trend.append(c["morale"])
+    weekly = weekly_activity(plan, now=now)
+    records = sorted(
+        (c for m in milestones for c in _history(m)
+         if isinstance(c, dict) and not c.get("undone_at") and c.get("morale")),
+        key=lambda c: str(c.get("date", "")),
+    )
+    morale_trend = [c["morale"] for c in records[-5:]]
 
     return {
         "total_milestones": len(milestones),
@@ -330,6 +337,35 @@ def get_plan_analysis(plan_name: str) -> dict:
         "days_elapsed": days_elapsed,
         "time_elapsed_pct": time_elapsed_pct,
         "progress_pct": progress_pct,
-        "morale_trend": morale_trend[-5:],
+        "morale_trend": morale_trend,
+        "weekly_activity": weekly,
         "status": _compute_plan_status(plan),
     }
+
+
+
+def weekly_activity(plan: dict, *, now: datetime | None = None) -> dict:
+    from plan_tracker.milestone_manager import _history, _hours
+
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=7)
+    current_count = 0
+    current_hours = 0
+    for milestone in plan.get("milestones", []):
+        if not isinstance(milestone, dict):
+            continue
+        for record in _history(milestone):
+            if not isinstance(record, dict) or record.get("undone_at"):
+                continue
+            try:
+                when = datetime.fromisoformat(record["date"])
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+            except (KeyError, ValueError, TypeError):
+                continue
+            if cutoff <= when <= now:
+                current_count += 1
+                current_hours += _hours(record.get("hours_spent"))
+    return {"hours_spent": current_hours, "checkins": current_count,
+            "hours_target": plan.get("weekly_hours_target", 0),
+            "progress_pct": weighted_progress(plan.get("milestones", []))}

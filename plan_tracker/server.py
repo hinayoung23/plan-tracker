@@ -32,18 +32,20 @@ from plan_tracker.milestone_manager import (
     add_milestone,
     update_milestone,
     add_checkin,
+    list_checkins,
+    revise_checkin,
     get_current_milestone,
     get_upcoming_milestones,
 )
-from plan_tracker.notification_queue import fetch_all, mark_delivered
+from plan_tracker.notification_queue import fetch_page, mark_delivered
 from plan_tracker.storage import DATA_DIR
 from plan_tracker.reminder import check_now as reminder_check_now_impl
 from plan_tracker.daily_tracker import (
     get_today_state,
     record_confirmation,
     check_review_timeout,
-    auto_mark_incomplete,
-    catch_up_past_timeouts,
+    review_id,
+    pending_review_deadlines,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -94,11 +96,17 @@ async def plan_create(
 
 
 @mcp.tool()
-async def plan_get(plan_name: str) -> str:
+async def plan_get(plan_name: str, include_history: bool = True) -> str:
     """Get a plan by name."""
-    plan = get_plan(plan_name)
+    try:
+        plan = get_plan(plan_name)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
     if plan is None:
         return _json_response({"success": False, "error": f"Plan '{plan_name}' not found"})
+    if not include_history:
+        for milestone in plan.get("milestones", []):
+            milestone.pop("checkins", None)
     return _json_response({"success": True, "plan": plan})
 
 
@@ -188,93 +196,73 @@ async def milestone_upcoming(plan_name: str, days_ahead: int = 7) -> str:
 
 @mcp.tool()
 async def checkin_add(
-    plan_name: str,
-    milestone_id: str,
-    progress_pct: int,
-    hours_spent: int = 0,
-    notes: str = "",
-    blockers: str = "",
-    morale: str = "neutral",
+    plan_name: str, milestone_id: str, progress_pct: int, hours_spent: int = 0,
+    notes: str = "", blockers: str = "", morale: str = "neutral",
+    request_id: str | None = None,
 ) -> str:
-    """Record a check-in for a milestone. Auto-updates milestone status and completion."""
+    """Record progress. Use the same request_id when retrying a submission."""
     try:
-        result = add_checkin(
-            plan_name=plan_name, milestone_id=milestone_id,
-            progress_pct=progress_pct, hours_spent=hours_spent,
-            notes=notes, blockers=blockers, morale=morale,
-        )
+        result = add_checkin(plan_name, milestone_id, progress_pct, hours_spent, notes,
+                             blockers, morale, request_id=request_id, compact=True)
         return _json_response({"success": True, "milestone": result})
-    except ValueError as e:
-        return _json_response({"success": False, "error": str(e)})
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
+
+
+@mcp.tool()
+async def checkin_history(plan_name: str, milestone_id: str, offset: int = 0,
+                          limit: int = 25, include_undone: bool = False) -> str:
+    """Read a page of check-ins with stable record IDs."""
+    try:
+        result = list_checkins(plan_name, milestone_id, offset=offset, limit=limit,
+                               include_undone=include_undone)
+        return _json_response({"success": True, **result})
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
+
+
+@mcp.tool()
+async def checkin_update(plan_name: str, milestone_id: str, checkin_id: str, updates: dict) -> str:
+    """Correct selected fields of an existing check-in and recalculate progress."""
+    try:
+        result = revise_checkin(plan_name, milestone_id, checkin_id, updates)
+        return _json_response({"success": True, "milestone": result})
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
+
+
+@mcp.tool()
+async def checkin_undo(plan_name: str, milestone_id: str, checkin_id: str) -> str:
+    """Undo one explicitly selected check-in and recalculate progress."""
+    try:
+        result = revise_checkin(plan_name, milestone_id, checkin_id, undo=True)
+        return _json_response({"success": True, "milestone": result})
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
 
 
 # ── Reminder tools ──
 
 @mcp.tool()
 async def reminder_configure(plan_name: str, config: dict) -> str:
-    """Configure reminders for a plan. config keys: enabled, before_due_days, weekly_checkin_day, weekly_checkin_time, daily_checkin_time, daily_review_time, daily_checkin_enabled, daily_review_enabled, confirmation_timeout_minutes, notification_channels."""
-    from plan_tracker.storage import sanitize_plan, modify_plan
-
-    # Validate all fields before modifying
-    int_keys = {"before_due_days", "confirmation_timeout_minutes"}
-    bool_keys = {"enabled", "daily_checkin_enabled", "daily_review_enabled"}
-    time_keys = {"weekly_checkin_time", "daily_checkin_time", "daily_review_time"}
-    day_keys = {"weekly_checkin_day"}
-    valid_days = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", ""}
-    valid_channels = {"mcp", "webhook", "email"}
-    validated = {}
-    for key in config:
-        if key not in ("enabled", "before_due_days", "weekly_checkin_day",
-                       "weekly_checkin_time", "daily_checkin_time", "daily_review_time",
-                       "daily_checkin_enabled", "daily_review_enabled",
-                       "confirmation_timeout_minutes", "notification_channels"):
-            continue
-        val = config[key]
-        if key in int_keys:
-            try: val = int(val)
-            except (ValueError, TypeError): return _json_response({"success": False, "error": f"{key} must be an integer"})
-            if val < 0: return _json_response({"success": False, "error": f"{key} must be >= 0"})
-        elif key in bool_keys:
-            val = val if isinstance(val, bool) else str(val).lower() in ("true", "1", "yes")
-        elif key in time_keys:
-            from plan_tracker.reminder import _validate_time_str
-            if not _validate_time_str(str(val)):
-                return _json_response({"success": False, "error": f"Invalid time: {val} (use HH:MM)"})
-        elif key in day_keys:
-            if str(val).lower() not in valid_days:
-                return _json_response({"success": False, "error": f"Invalid day: {val}"})
-        elif key == "notification_channels":
-            if isinstance(val, str): val = [c.strip() for c in val.split(",")]
-            if not isinstance(val, list): return _json_response({"success": False, "error": "notification_channels must be a list"})
-            for ch in val:
-                if ch not in valid_channels: return _json_response({"success": False, "error": f"Unknown channel: {ch}"})
-        validated[key] = val
-
-    result = [None]
-    def _do(plan):
-        reminders = plan.setdefault("reminders", {})
-        for key, val in validated.items():
-            reminders[key] = val
-        result[0] = dict(reminders)
-
+    """Set reminder times, pauses, quiet hours and check-in confirmation policy."""
+    from plan_tracker.reminder_policy import configure
+    if "notification_channels" in config or "mirror_to_mcp" in config:
+        return _json_response({"success": False, "error": "manage notification routes in the local CLI"})
     try:
-        modify_plan(plan_name, _do)
-    except ValueError as e:
-        return _json_response({"success": False, "error": str(e)})
-
+        reminders = configure(plan_name, config)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
     _signal_reschedule()
-    return _json_response({"success": True,
-        "reminders": sanitize_plan({"reminders": result[0]})["reminders"]})
+    return _json_response({"success": True, "reminders": reminders})
 
 
 @mcp.tool()
 async def reminder_toggle(plan_name: str, enabled: bool) -> str:
     """Enable or disable reminders for a plan."""
-    from plan_tracker.storage import modify_plan
+    from plan_tracker.reminder_policy import configure
     try:
-        def _do(plan):
-            plan.setdefault("reminders", {})["enabled"] = enabled
-        modify_plan(plan_name, _do)
+        configure(plan_name, {"enabled": enabled})
     except ValueError as e:
         return _json_response({"success": False, "error": str(e)})
     _signal_reschedule()
@@ -284,10 +272,12 @@ async def reminder_toggle(plan_name: str, enabled: bool) -> str:
 # ── Daily confirmation tools ──
 
 @mcp.tool()
-async def daily_confirm(plan_name: str, status: str, notes: str = "") -> str:
-    """Confirm today's plan completion. status: completed | partial | incomplete."""
+async def daily_confirm(plan_name: str, status: str, notes: str = "",
+                        target_date: str | None = None, reminder_id: str | None = None) -> str:
+    """Confirm a review by date or reminder ID. Status is completed, partial, or incomplete."""
     try:
-        result = record_confirmation(plan_name, completion_status=status, notes=notes)
+        result = record_confirmation(plan_name, completion_status=status, notes=notes,
+                                     target_date=target_date, reminder_id=reminder_id)
         if result.get("is_archived"):
             return _json_response({
                 "success": True,
@@ -327,9 +317,13 @@ async def daily_status(plan_name: str) -> str:
                 "configured_time": reminders.get("daily_checkin_time", "08:30"),
                 "enabled": reminders.get("daily_checkin_enabled", True),
             },
+            "open_reviews": [{"date": day, "review_id": review_id(plan_name, day),
+                              "deadline": deadline.isoformat()} for day, deadline in
+                             pending_review_deadlines(plan_name, timeout_minutes).items()],
             "evening_review": {
-                "sent": today_state.get("review_reminded", False),
-                "sent_at": today_state.get("review_reminded_at"),
+                "queued": today_state.get("review_pending_delivery", False),
+                "sent": today_state.get("review_reminded", False) and not today_state.get("review_pending_delivery"),
+                "sent_at": None if today_state.get("review_pending_delivery") else today_state.get("review_reminded_at"),
                 "configured_time": reminders.get("daily_review_time", "21:30"),
                 "enabled": reminders.get("daily_review_enabled", True),
                 "timeout_minutes": timeout_minutes,
@@ -348,79 +342,14 @@ async def daily_status(plan_name: str) -> str:
 
 @mcp.tool()
 async def email_configure(plan_name: str, config: dict) -> str:
-    """Configure email notifications via mail.tempbox.cn. config: enabled, api_url, api_key_id, api_secret, recipient."""
-    from plan_tracker.storage import sanitize_plan, modify_plan
-
-    # Validate first
-    validated_email = {}
-    for key in ("enabled", "api_url", "api_key_id", "api_secret", "recipient"):
-        if key in config:
-            val = config[key]
-            if key == "api_url" and isinstance(val, str):
-                from urllib.parse import urlparse
-                parsed = urlparse(val)
-                if parsed.scheme != "https":
-                    return _json_response({"success": False, "error": "Email API URL must use HTTPS"})
-                if parsed.hostname is None:
-                    return _json_response({"success": False, "error": "Invalid email API URL"})
-                allowed_hosts = {"mail.tempbox.cn", "api.sendgrid.com", "api.mailgun.net",
-                                "smtp.gmail.com", "smtp.office365.com"}
-                if parsed.hostname not in allowed_hosts and not parsed.hostname.endswith(".tempbox.cn"):
-                    return _json_response({"success": False,
-                        "error": f"Email API host '{parsed.hostname}' not allowed."})
-            validated_email[key] = val
-
-    result = [None]
-    def _do(plan):
-        email = plan.setdefault("reminders", {}).setdefault("email", {})
-        for key, val in validated_email.items():
-            email[key] = val
-        channels = plan["reminders"].setdefault("notification_channels", ["mcp"])
-        if "email" not in channels:
-            channels.append("email")
-        result[0] = {k: v for k, v in email.items() if k != "api_secret"}
-        if email.get("api_secret"):
-            result[0]["api_secret"] = "***"
-
-    try:
-        modify_plan(plan_name, _do)
-    except ValueError as e:
-        return _json_response({"success": False, "error": str(e)})
-
-    return _json_response({"success": True, "email": result[0]})
+    """Return the local-only configuration entry point for email delivery."""
+    return _json_response({"success": False, "error": "use local notification email-setup"})
 
 
 @mcp.tool()
 async def webhook_configure(plan_name: str, config: dict) -> str:
-    """Configure webhook notifications for real-time push delivery. config: url (required)."""
-    from plan_tracker.storage import modify_plan
-
-    validated = {}
-    if "url" in config:
-        from urllib.parse import urlparse
-        parsed = urlparse(config["url"])
-        if parsed.scheme not in ("http", "https"):
-            return _json_response({"success": False, "error": "Webhook URL must use http or https"})
-        if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
-            return _json_response({"success": False, "error": "Webhook URL must point to localhost"})
-        validated["url"] = config["url"]
-
-    result = [None]
-    def _do(plan):
-        webhook = plan.setdefault("reminders", {}).setdefault("webhook", {})
-        webhook.update(validated)
-        channels = plan["reminders"].setdefault("notification_channels", ["mcp"])
-        if "webhook" not in channels:
-            channels.append("webhook")
-        result[0] = dict(webhook)
-
-    try:
-        modify_plan(plan_name, _do)
-    except ValueError as e:
-        return _json_response({"success": False, "error": str(e)})
-
-    _signal_reschedule()
-    return _json_response({"success": True, "webhook": result[0]})
+    """Return the local-only configuration entry point for chat delivery."""
+    return _json_response({"success": False, "error": "use local notification route-set and route-assign"})
 
 
 @mcp.tool()
@@ -433,13 +362,33 @@ async def reminder_check_now() -> str:
 # ── Notification queue tools ──
 
 @mcp.tool()
-async def notification_fetch() -> str:
-    """Fetch pending reminder notifications from the daemon queue."""
-    pending = fetch_all()
+async def notification_claim() -> str:
+    """Claim one queued MCP-only notification for exclusive handling."""
+    from plan_tracker.notification_queue import claim
+    note = claim(["mcp"], lease_seconds=120)
+    return _json_response({"success": True, "notification": note})
+
+
+@mcp.tool()
+async def notification_settle(notification_id: str, lease: str, retry: bool = False) -> str:
+    """Acknowledge one claimed MCP notification or release it for a retry."""
+    from plan_tracker.notification_queue import settle_mcp
+    accepted = settle_mcp(notification_id, lease, retry=retry)
+    return _json_response({"success": accepted})
+
+
+@mcp.tool()
+async def notification_fetch(limit: int = 100, cursor: str | None = None) -> str:
+    """Fetch one page of pending MCP notifications, optionally continuing from a cursor."""
+    try:
+        pending, next_cursor = fetch_page(limit, cursor)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)})
     return _json_response({
         "success": True,
         "count": len(pending),
         "notifications": pending,
+        "next_cursor": next_cursor,
     })
 
 

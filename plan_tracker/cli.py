@@ -37,10 +37,9 @@ Exit code 0 on success, 1 on failure.
 import argparse
 import json
 import os
-import re
 import shlex
+import shutil
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -49,7 +48,7 @@ from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 
 from plan_tracker.daemon import is_running, read_pid, remove_pid, PID_FILE
-from plan_tracker.notification_queue import fetch_all, get_pending_text, mark_delivered
+from plan_tracker.notification_queue import fetch_page, mark_delivered
 
 # Default cron job configuration
 _DEFAULT_CRON_JOB_ID = "plan-tracker-notification-check"
@@ -269,17 +268,38 @@ def cmd_checkin_add(args) -> None:
             notes=getattr(args, "notes", ""),
             blockers=getattr(args, "blockers", ""),
             morale=getattr(args, "morale", "neutral"),
+            request_id=getattr(args, "request_id", None),
+            compact=True,
         )
         _emit(_ok(result))
     except ValueError as e:
         _emit(_err(str(e)), ok=False)
 
 
+def cmd_checkin_history(args) -> None:
+    from plan_tracker.milestone_manager import list_checkins
+    try:
+        _emit(_ok(list_checkins(args.plan, args.milestone, offset=args.offset,
+                                limit=args.limit, include_undone=args.include_undone)))
+    except ValueError as exc:
+        _emit(_err(str(exc)), ok=False)
+
+
+def cmd_checkin_revise(args) -> None:
+    from plan_tracker.milestone_manager import revise_checkin
+    values = {key: getattr(args, key) for key in ("progress_pct", "hours_spent", "notes", "blockers", "morale")
+              if getattr(args, key, None) is not None}
+    try:
+        _emit(_ok(revise_checkin(args.plan, args.milestone, args.id, values, undo=args.action == "undo")))
+    except ValueError as exc:
+        _emit(_err(str(exc)), ok=False)
+
+
 # ── Daily commands ────────────────────────────────────────────────
 
 def cmd_daily_status(args) -> None:
     from plan_tracker.storage import load_plan
-    from plan_tracker.daily_tracker import get_today_state, check_review_timeout
+    from plan_tracker.daily_tracker import get_today_state, check_review_timeout, pending_review_deadlines, review_id
 
     plan = load_plan(args.plan)
     if plan is None:
@@ -299,9 +319,13 @@ def cmd_daily_status(args) -> None:
             "configured_time": reminders.get("daily_checkin_time", "08:30"),
             "enabled": reminders.get("daily_checkin_enabled", True),
         },
+        "open_reviews": [{"date": day, "review_id": review_id(args.plan, day),
+                          "deadline": deadline.isoformat()} for day, deadline in
+                         pending_review_deadlines(args.plan, timeout_minutes).items()],
         "evening_review": {
-            "sent": today_state.get("review_reminded", False),
-            "sent_at": today_state.get("review_reminded_at"),
+            "queued": today_state.get("review_pending_delivery", False),
+            "sent": today_state.get("review_reminded", False) and not today_state.get("review_pending_delivery"),
+            "sent_at": None if today_state.get("review_pending_delivery") else today_state.get("review_reminded_at"),
             "configured_time": reminders.get("daily_review_time", "21:30"),
             "enabled": reminders.get("daily_review_enabled", True),
             "timeout_minutes": timeout_minutes,
@@ -324,6 +348,8 @@ def cmd_daily_confirm(args) -> None:
             args.plan,
             completion_status=args.status,
             notes=getattr(args, "notes", ""),
+            target_date=getattr(args, "date", None),
+            reminder_id=getattr(args, "reminder_id", None),
         )
         if result.get("is_archived"):
             _emit(_ok(result, message=(
@@ -360,50 +386,31 @@ def _signal_reschedule() -> None:
 
 
 def cmd_reminder_configure(args) -> None:
-    from plan_tracker.storage import modify_plan
-    configurable = (
-        "enabled", "before_due_days", "weekly_checkin_day", "weekly_checkin_time",
-        "daily_checkin_time", "daily_review_time",
-        "daily_checkin_enabled", "daily_review_enabled",
-        "confirmation_timeout_minutes", "notification_channels",
-    )
-    validated = {}
-    for key in configurable:
-        val = getattr(args, key.replace("-", "_"), None)
-        if val is not None:
-            if key in ("enabled", "daily_checkin_enabled", "daily_review_enabled"):
-                validated[key] = val.lower() == "true" if isinstance(val, str) else bool(val)
-            elif key in ("before_due_days", "confirmation_timeout_minutes"):
-                validated[key] = int(val)
-            elif key == "notification_channels":
-                validated[key] = val.split(",")
-            else:
-                validated[key] = val
-
-    result = [None]
-    def _do(plan):
-        reminders = plan.setdefault("reminders", {})
-        reminders.update(validated)
-        result[0] = dict(reminders)
+    from plan_tracker.reminder_policy import configure
+    values = vars(args).copy()
+    for name in ("command", "action", "plan", "clear_quiet", "resume"):
+        values.pop(name, None)
+    values = {name: value for name, value in values.items() if value is not None}
+    if args.clear_quiet:
+        values.update(quiet_start=None, quiet_end=None)
+    if args.resume:
+        values["paused_until"] = None
     try:
-        modify_plan(args.plan, _do)
-    except ValueError as e:
-        _emit(_err(str(e)), ok=False)
+        result = configure(args.plan, values)
+    except ValueError as exc:
+        _emit(_err(str(exc)), ok=False)
     _signal_reschedule()
-    _emit(_ok(result[0]))
+    _emit(_ok(result))
 
 
 def cmd_reminder_toggle(args) -> None:
-    from plan_tracker.storage import modify_plan
-    enabled = args.enabled.lower() == "true" if isinstance(args.enabled, str) else bool(args.enabled)
-    def _do(plan):
-        plan.setdefault("reminders", {})["enabled"] = enabled
+    from plan_tracker.reminder_policy import configure
     try:
-        modify_plan(args.plan, _do)
-    except ValueError as e:
-        _emit(_err(str(e)), ok=False)
+        result = configure(args.plan, {"enabled": args.enabled})
+    except ValueError as exc:
+        _emit(_err(str(exc)), ok=False)
     _signal_reschedule()
-    _emit(_ok(enabled=enabled))
+    _emit(_ok(enabled=result["enabled"]))
 
 
 def cmd_reminder_check_now(args) -> None:
@@ -415,8 +422,12 @@ def cmd_reminder_check_now(args) -> None:
 # ── Notification commands ─────────────────────────────────────────
 
 def cmd_notification_fetch(args) -> None:
-    pending = fetch_all()
-    _emit(_ok(notifications=pending, count=len(pending)))
+    try:
+        pending, cursor = fetch_page(args.limit, args.cursor)
+    except ValueError as exc:
+        _emit(_err(str(exc)), ok=False)
+        return
+    _emit(_ok(notifications=pending, count=len(pending), next_cursor=cursor))
 
 
 def cmd_notification_ack(args) -> None:
@@ -425,6 +436,57 @@ def cmd_notification_ack(args) -> None:
         _emit(json.dumps({"success": False, "error": f"Only {count}/{len(args.ids)} acknowledged"}, ensure_ascii=False), ok=False)
     else:
         _emit(_ok(acknowledged=count))
+
+
+def cmd_delivery_config(args) -> None:
+    from plan_tracker.routes import chat_routes, read_private_json, save_email, set_chat_route
+    from plan_tracker.storage import DATA_DIR, modify_plan
+    from plan_tracker.notification_queue import redrive
+    try:
+        if args.action == "route-list":
+            _emit(_ok({"routes": sorted(chat_routes(DATA_DIR))}))
+            return
+        if args.action == "route-set":
+            set_chat_route(DATA_DIR, args.route, read_private_json(Path(args.config).expanduser()))
+            _emit(_ok({"route": args.route}))
+            return
+        if args.action == "retry":
+            destination = None
+            if args.route:
+                destination = {"kind": "mcp"} if args.route == "mcp" else chat_routes(DATA_DIR)[args.route]
+            output = redrive(args.id, destination)
+            if output is None:
+                raise ValueError("failed delivery not found")
+            _emit(_ok({"id": output}))
+            return
+        if args.action == "route-assign":
+            local = chat_routes(DATA_DIR)
+            if any(route not in local for route in args.routes):
+                raise ValueError("unrecognized local route")
+
+            def configure(plan):
+                reminders = plan.setdefault("reminders", {})
+                reminders["notification_routes"] = list(dict.fromkeys(args.routes))
+                channels = reminders.setdefault("notification_channels", ["mcp"])
+                if "webhook" not in channels:
+                    channels.append("webhook")
+        else:
+            config = read_private_json(Path(args.config).expanduser())
+
+            def configure(plan):
+                # The plan lock protects this reference while the secret store is updated.
+                save_email(DATA_DIR, args.plan, config)
+                reminders = plan.setdefault("reminders", {})
+                reminders["email"] = {"enabled": True, "credential_ref": args.plan}
+                channels = reminders.setdefault("notification_channels", ["mcp"])
+                if "email" not in channels:
+                    channels.append("email")
+
+        modify_plan(args.plan, configure)
+        _signal_reschedule()
+        _emit(_ok({"configured": True}))
+    except (OSError, TypeError, ValueError, KeyError):
+        _emit(_err("local notification configuration or delivery record is invalid"), ok=False)
 
 
 # ── Daemon commands (existing) ────────────────────────────────────
@@ -619,11 +681,12 @@ def cmd_notifications(json_output: bool = False, ack: bool = False) -> None:
     """Print pending notifications."""
     if not is_running():
         cmd_daemon_start()
-    pending = fetch_all()
+    pending, _ = fetch_page()
     if json_output:
         print(json.dumps(pending, ensure_ascii=False, indent=2))
     else:
-        text = get_pending_text()
+        text = "\n\n".join(f"--- [{n['type']}] {n['plan_title']} ---\n{n['message']}\n(id: {n['id']})"
+                            for n in pending)
         if text:
             print(text, end="")
     if ack and pending:
@@ -647,7 +710,7 @@ def cmd_deliver(no_ack: bool = False) -> None:
     """
     if not is_running():
         cmd_daemon_start()
-    pending = fetch_all()
+    pending, _ = fetch_page()
     if not pending:
         return
     lines, ids = [], []
@@ -687,7 +750,6 @@ def _webhook_receiver_script_path() -> Path:
 
 
 _DEFAULT_AGENT_ID = "main"
-_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", re.IGNORECASE)
 
 
 def _detect_delivery_channel() -> tuple[str, str, str]:
@@ -721,64 +783,22 @@ def _detect_delivery_channel() -> tuple[str, str, str]:
 
 
 def _read_private_delivery_config(config_path: str | Path) -> tuple[str, str, str]:
-    """Read channel, target, and agent ID from a private JSON file."""
-    path = Path(config_path).expanduser()
-    fd = -1
+    from plan_tracker.routes import chat_destination, read_private_json
     try:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("delivery config must be a regular file")
-        if st.st_mode & 0o077:
-            raise ValueError("delivery config must not grant group/other access (use 0600)")
-        if st.st_size > 65536:
-            raise ValueError("delivery config exceeds 64 KiB")
-        chunks = []
-        remaining = 65537
-        while remaining:
-            chunk = os.read(fd, min(65536, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-        if len(payload) > 65536:
-            raise ValueError("delivery config exceeds 64 KiB")
-        data = json.loads(payload)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError(f"cannot read private delivery config: {exc}") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    channel = data.get("channel", "") if isinstance(data, dict) else ""
-    to = (data.get("to") or data.get("target") or "") if isinstance(data, dict) else ""
-    agent_id = data.get("agentId", _DEFAULT_AGENT_ID) if isinstance(data, dict) else ""
-    if not isinstance(channel, str) or not channel.strip():
-        raise ValueError("delivery config requires a string 'channel'")
-    if not isinstance(to, str) or not to.strip():
-        raise ValueError("delivery config requires a string 'to' or 'target'")
-    if not isinstance(agent_id, str) or not agent_id.strip():
-        raise ValueError("delivery config 'agentId' must be a non-empty string")
-    channel, to, agent_id = channel.strip(), to.strip(), agent_id.strip()
-    if len(channel) > 64 or len(to) > 1024:
-        raise ValueError("delivery channel or target is too long")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in channel + to + agent_id):
-        raise ValueError("delivery channel, target, and agentId must not contain control characters")
-    if not _AGENT_ID_RE.fullmatch(agent_id):
-        raise ValueError("delivery agentId must be a valid OpenClaw agent ID")
-    return channel, to, agent_id.lower()
+        info = chat_destination(read_private_json(Path(config_path).expanduser()))
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError("cannot read private delivery configuration") from exc
+    return info["channel"], info["target"], info["agentId"]
 
 
 def _resolve_delivery_config(config_path: str = "") -> tuple[str, str, str]:
     if config_path:
         return _read_private_delivery_config(config_path)
-
+    from plan_tracker.routes import chat_routes
     from plan_tracker.storage import DATA_DIR
-    saved = DATA_DIR / "webhook_delivery.json"
-    if saved.exists():
-        return _read_private_delivery_config(saved)
+    default = chat_routes(DATA_DIR).get("default")
+    if default:
+        return default["channel"], default["target"], default["agentId"]
     return _detect_delivery_channel()
 
 
@@ -799,12 +819,6 @@ def cmd_webhook_setup(port: int = 9876, delivery_config_path: str = "",
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-    if not to:
-        print("Error: could not auto-detect delivery target.")
-        print("  Store channel/to and optional agentId in a 0600 JSON file and "
-              "pass --delivery-config <path>.")
-        sys.exit(1)
-
     try:
         script_path = _webhook_receiver_script_path()
     except FileNotFoundError as exc:
@@ -816,23 +830,11 @@ def cmd_webhook_setup(port: int = 9876, delivery_config_path: str = "",
     os.chmod(DATA_DIR, 0o700)
     log_dir = str(DATA_DIR)
 
-    delivery_config = {"channel": channel, "to": to, "agentId": agent_id}
+    from plan_tracker.routes import set_chat_route, wake_key
     if not dry_run:
-        config_file = DATA_DIR / "webhook_delivery.json"
-        # Atomic write — unlink stale tmp (may have wrong perms), create new
-        tmp = config_file.with_suffix(".tmp")
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        payload = json.dumps(delivery_config, ensure_ascii=False, indent=2).encode("utf-8")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            _write_all(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        tmp.replace(config_file)
+        if to:
+            set_chat_route(DATA_DIR, "default", {"channel": channel, "to": to, "agentId": agent_id})
+        wake_key(DATA_DIR, create=True)
 
     plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -895,8 +897,21 @@ def cmd_webhook_setup(port: int = 9876, delivery_config_path: str = "",
         sys.exit(1)
     print(f"✓ Webhook receiver installed and started")
     print(f"  Listen: http://127.0.0.1:{port}")
-    print(f"  Channel: {channel}")
-    print(f"  Target: {_redact_target(to)}")
+    if to:
+        print(f"  Channel: {channel}")
+        print(f"  Target: {_redact_target(to)}")
+
+
+def cmd_delivery_worker(args) -> None:
+    from plan_tracker.routes import wake_key
+    from plan_tracker.storage import DATA_DIR
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(DATA_DIR, 0o700)
+    wake_key(DATA_DIR, create=True)
+    python = _runtime_python()
+    script = _webhook_receiver_script_path()
+    env = {**os.environ, "PYTHONPATH": _detect_plan_tracker_path(), "PLAN_TRACKER_DATA_DIR": str(DATA_DIR)}
+    os.execve(python, [python, str(script), "--port", str(args.port)], env)
 
 
 def cmd_cron_setup(
@@ -1013,18 +1028,28 @@ def _detect_plan_tracker_path() -> str:
 
 
 def _openclaw_config_path() -> Path | None:
-    candidate = Path.home() / ".openclaw" / "openclaw.json"
+    override = os.environ.get("OPENCLAW_CONFIG_PATH")
+    state = Path(os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw").expanduser()
+    candidate = Path(override).expanduser() if override else state / "openclaw.json"
     if candidate.exists():
         return candidate
     return None
 
 
 def _add_mcp_server_to_config(config_path: Path, dry_run: bool = False) -> bool:
+    from plan_tracker.storage import DATA_DIR
+    desired = {"command": _runtime_python(), "args": ["-m", "plan_tracker.server"],
+               "env": {"PLAN_TRACKER_DATA_DIR": str(DATA_DIR)}}
     try:
         with open(config_path, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f"cannot read {config_path}: {exc}") from exc
+    except json.JSONDecodeError:
+        # Delegate JSON5 files to the host, which also handles profile includes.
+        if _configure_openclaw(config_path, desired, dry_run):
+            return True
+        raise RuntimeError("JSON5 setup requires the OpenClaw CLI") from None
+    except OSError as exc:
+        raise RuntimeError(f"cannot read {config_path}") from exc
 
     if not isinstance(cfg, dict):
         raise RuntimeError(f"invalid OpenClaw config in {config_path}: root must be an object")
@@ -1044,14 +1069,6 @@ def _add_mcp_server_to_config(config_path: Path, dry_run: bool = False) -> bool:
             f"invalid OpenClaw config in {config_path}: mcp.servers must be an object"
         )
 
-    from plan_tracker.storage import DATA_DIR
-    desired = {
-        "command": _runtime_python(),
-        "args": ["-m", "plan_tracker.server"],
-        "env": {
-            "PLAN_TRACKER_DATA_DIR": str(DATA_DIR),
-        },
-    }
     action = "update" if "plan-tracker" in servers else "add"
     if servers.get("plan-tracker") == desired:
         if not dry_run:
@@ -1059,27 +1076,46 @@ def _add_mcp_server_to_config(config_path: Path, dry_run: bool = False) -> bool:
         print("MCP server 'plan-tracker' already configured and up-to-date.")
         return False
 
-    servers["plan-tracker"] = desired
+    if _configure_openclaw(config_path, desired, dry_run):
+        return True
     if dry_run:
         print(f"\nWould {action} in {config_path}:")
         print(json.dumps({"mcp": {"servers": {"plan-tracker": desired}}},
                          ensure_ascii=False, indent=2))
         return True
-    tmp_path = config_path.with_suffix(".tmp")
+    from plan_tracker.file_lock import LockedFile
+    if config_path.is_symlink():
+        raise RuntimeError("OpenClaw configuration must be a regular file")
     try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    payload = json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        _write_all(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    tmp_path.replace(config_path)
-    os.chmod(config_path, 0o600)
+        with LockedFile(config_path) as latest:
+            if not isinstance(latest, dict):
+                raise ValueError("configuration must be an object")
+            if latest.get("mcp") is None:
+                latest["mcp"] = {}
+            if latest["mcp"].get("servers") is None:
+                latest["mcp"]["servers"] = {}
+            latest["mcp"]["servers"]["plan-tracker"] = desired
+    except (OSError, AttributeError, TypeError, ValueError):
+        raise RuntimeError("OpenClaw MCP configuration could not be updated") from None
     print(f"✓ {'Updated' if action == 'update' else 'Added'} plan-tracker MCP server in {config_path}")
+    return True
+
+
+def _configure_openclaw(path: Path, desired: dict, dry_run: bool) -> bool:
+    executable = shutil.which("openclaw")
+    if executable is None:
+        return False
+    args = [executable, "config", "set", "mcp.servers.plan-tracker", json.dumps(desired), "--strict-json"]
+    if dry_run:
+        args.append("--dry-run")
+    try:
+        result = subprocess.run(args, env={**os.environ, "OPENCLAW_CONFIG_PATH": str(path.resolve())},
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("OpenClaw CLI could not save the MCP configuration") from None
+    if result.returncode:
+        raise RuntimeError("OpenClaw rejected the Plan Tracker MCP configuration")
+    print(f"{'Validated' if dry_run else 'Updated'} Plan Tracker MCP configuration in {path}")
     return True
 
 
@@ -1118,8 +1154,9 @@ def cmd_setup(dry_run: bool = False) -> None:
         print(f"  • Daemon: {'running' if is_running() else 'not running'}")
     persistence = "launchd KeepAlive" if _supports_launchd() else "MCP server watchdog"
     print(f"  • Daemon persistence: {persistence}")
-    print(f"\n  Next step — set up notification polling (optional):")
-    print(f"    python -m plan_tracker.cli cron-setup --help")
+    print("\n  Configure the independent notification worker for chat or email delivery.")
+    print("    macOS: python -m plan_tracker.cli webhook-setup --help")
+    print("    Other platforms: python -m plan_tracker.cli notification worker --help")
 
 
 # ── Shared argument builders ──────────────────────────────────────
@@ -1215,6 +1252,23 @@ def main() -> None:
     p.add_argument("--notes", default="", help="Check-in notes")
     p.add_argument("--blockers", default="", help="Blockers encountered")
     p.add_argument("--morale", default="neutral", help="Morale: struggling|neutral|good|great")
+    p.add_argument("--request-id", help="Stable ID to reuse when retrying")
+    p = ci_sub.add_parser("history", help="Read a page of check-ins")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--milestone", required=True)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=25)
+    p.add_argument("--include-undone", action="store_true")
+    for operation in ("update", "undo"):
+        p = ci_sub.add_parser(operation, help=f"{operation.title()} a check-in")
+        p.add_argument("--plan", required=True)
+        p.add_argument("--milestone", required=True)
+        p.add_argument("--id", required=True)
+        if operation == "update":
+            p.add_argument("--progress", type=int, dest="progress_pct")
+            p.add_argument("--hours", type=int, dest="hours_spent")
+            for field in ("notes", "blockers", "morale"):
+                p.add_argument(f"--{field}")
 
     # ── daily ──────────────────────────────────────────────────
     daily_parser = sub.add_parser("daily", help="Daily reminder / confirmation")
@@ -1227,6 +1281,8 @@ def main() -> None:
     p.add_argument("--plan", required=True, help="Plan name")
     p.add_argument("--status", required=True, help="completion status: completed|partial|incomplete")
     p.add_argument("--notes", default="", help="Confirmation notes")
+    p.add_argument("--date", metavar="YYYY-MM-DD")
+    p.add_argument("--reminder-id", help="ID shown in the review notification")
 
     # ── reminder ───────────────────────────────────────────────
     rem_parser = sub.add_parser("reminder", help="Reminder configuration")
@@ -1244,6 +1300,14 @@ def main() -> None:
     p.add_argument("--daily-review-enabled", help="Enable evening review (true/false)")
     p.add_argument("--confirmation-timeout-minutes", type=int, help="Review timeout in minutes")
     p.add_argument("--notification-channels", help="Comma-separated channels (e.g. mcp,webhook)")
+    p.add_argument("--checkin-confirmation", choices=("off", "window", "same_day"))
+    p.add_argument("--paused-until", metavar="YYYY-MM-DD")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--quiet-start", metavar="HH:MM")
+    p.add_argument("--quiet-end", metavar="HH:MM")
+    p.add_argument("--clear-quiet", action="store_true")
+    p.add_argument("--mirror-to-mcp", choices=("true", "false"))
+    p.add_argument("--missed-summary-enabled", choices=("true", "false"))
 
     p = rem_sub.add_parser("toggle", help="Enable or disable reminders")
     p.add_argument("--plan", required=True, help="Plan name")
@@ -1255,10 +1319,29 @@ def main() -> None:
     notif_parser = sub.add_parser("notification", help="Notification queue management")
     notif_sub = notif_parser.add_subparsers(dest="action", help="Notification actions")
 
-    notif_sub.add_parser("fetch", help="Fetch pending notifications")
+    p = notif_sub.add_parser("fetch", help="Fetch a page of pending notifications")
+    p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--cursor", help="Cursor returned by an earlier page")
 
     p = notif_sub.add_parser("ack", help="Mark notifications as delivered")
     p.add_argument("ids", nargs="+", help="Notification IDs to ack")
+
+    notif_sub.add_parser("route-list", help="List approved route names")
+    p = notif_sub.add_parser("worker", help="Run the delivery worker in the foreground")
+    p.add_argument("--port", type=int, default=9876)
+    p = notif_sub.add_parser("route-set", help="Save a chat route from a private JSON file")
+    p.add_argument("--route", required=True)
+    p.add_argument("--config", required=True)
+    p = notif_sub.add_parser("route-assign", help="Assign local chat routes to a plan")
+    p.add_argument("--plan", required=True)
+    p.add_argument("routes", nargs="+")
+    p = notif_sub.add_parser("email-setup", help="Configure mail from a private JSON file")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--config", required=True)
+    p = notif_sub.add_parser("retry", help="Redrive a failed delivery")
+    p.add_argument("--id", required=True)
+    p.add_argument("--route", help="Approved route for explicitly rerouting")
+    sub.add_parser("diagnose", help="Read-only version, reminder and delivery diagnostics")
 
     # ── daemon ─────────────────────────────────────────────────
     daemon_parser = sub.add_parser("daemon", help="Daemon management")
@@ -1310,7 +1393,9 @@ def main() -> None:
         }.get(args.action, lambda a: parser.print_help())(args)
     # checkin
     elif args.command == "checkin":
-        {"add": cmd_checkin_add}.get(args.action, lambda a: parser.print_help())(args)
+        {"add": cmd_checkin_add, "history": cmd_checkin_history,
+         "update": cmd_checkin_revise, "undo": cmd_checkin_revise,
+         }.get(args.action, lambda a: parser.print_help())(args)
     # daily
     elif args.command == "daily":
         {"status": cmd_daily_status, "confirm": cmd_daily_confirm,
@@ -1323,7 +1408,14 @@ def main() -> None:
     # notification
     elif args.command == "notification":
         {"fetch": cmd_notification_fetch, "ack": cmd_notification_ack,
+         "route-set": cmd_delivery_config, "route-assign": cmd_delivery_config,
+         "route-list": cmd_delivery_config, "email-setup": cmd_delivery_config,
+         "retry": cmd_delivery_config, "worker": cmd_delivery_worker,
         }.get(args.action, lambda a: parser.print_help())(args)
+    elif args.command == "diagnose":
+        from plan_tracker.diagnostics import snapshot
+        from plan_tracker.storage import DATA_DIR
+        _emit(_ok(snapshot(DATA_DIR)))
     # daemon
     elif args.command == "daemon":
         if args.action == "start":

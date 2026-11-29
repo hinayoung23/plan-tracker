@@ -27,6 +27,9 @@ def _setup_test_env():
     import plan_tracker.reminder as rem
     rem.STATE_FILE = storage.DATA_DIR / ".reminder_state.json"
     rem.RESCHEDULE_MARKER = storage.DATA_DIR / ".reschedule_needed"
+    import plan_tracker.plan_manager as pm
+    pm.DATA_DIR = storage.DATA_DIR
+    pm.INDEX_FILE = storage.INDEX_FILE
     return tmpdir
 
 
@@ -69,7 +72,7 @@ def test_sanitize_plan():
     plan = {"reminders": {"email": {"api_secret": "sk-secret-123", "api_key_id": "key1"}}}
     s = sanitize_plan(plan)
     assert s["reminders"]["email"]["api_secret"] == "***"
-    assert s["reminders"]["email"]["api_key_id"] == "key1"
+    assert s["reminders"]["email"]["api_key_id"] == "***"
     assert plan["reminders"]["email"]["api_secret"] == "sk-secret-123"
 
 

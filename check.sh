@@ -12,6 +12,10 @@ echo "=== Integration tests ==="
 python3 test_integration.py
 
 echo ""
+echo "=== Release acceptance ==="
+python3 test_v215.py
+
+echo ""
 echo "=== Delivery process and retry tests ==="
 python3 test_delivery.py
 
@@ -40,8 +44,17 @@ echo "  pyproject.toml:    $TOML_VER"
 
 echo ""
 
-# Verify data dir permissions
-DATA_PERMS=$(stat -f '%Lp' "$(python3 -c "from plan_tracker.storage import DATA_DIR; print(DATA_DIR)" 2>/dev/null)" 2>/dev/null || echo "unknown")
+# Verify permissions in an isolated data directory.
+DATA_PERMS=$(python3 - <<'PY_CHECK'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from plan_tracker import storage
+with TemporaryDirectory(prefix="pt-check-perms-") as temporary:
+    storage.DATA_DIR = Path(temporary) / "data"
+    storage._ensure_data_dir()
+    print(f"{storage.DATA_DIR.stat().st_mode & 0o777:o}")
+PY_CHECK
+)
 echo "  data/ permissions: $DATA_PERMS"
 [ "$DATA_PERMS" = "700" ] || {
     echo "ERROR: data directory permissions must be 700"

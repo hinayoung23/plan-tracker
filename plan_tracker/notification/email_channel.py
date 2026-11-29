@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import socket
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -124,6 +125,7 @@ TPL_WEEKLY = """\
 总体进度：{progress_pct}%
 已完成里程碑：{completed}/{total}
 目标完成日期：{target_end_date}
+近 7 天投入：{hours_spent}/{hours_target} 小时，打卡 {checkin_count} 次
 
 📊 新的一周开始了，来看看计划的进展情况吧。
 
@@ -194,11 +196,20 @@ Plan Tracker · {send_time}
 """
 
 
+class _NoEmailRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_EMAIL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoEmailRedirect())
+
+
 class EmailChannel(NotificationChannel):
     """Email notification via mail.tempbox.cn with HMAC-SHA256 signing."""
 
     def __init__(self, config: dict | None = None):
         self.config = config or {}
+        self.error = None
 
     # ── NotificationChannel interface ──────────────────────────
 
@@ -208,14 +219,18 @@ class EmailChannel(NotificationChannel):
         plan_name: str,
         milestone_title: str,
         milestone_id: str,
+        *,
+        idempotency_key: str | None = None,
     ) -> bool:
         """Send an email notification. Returns True on success."""
         api_key_id = self.config.get("api_key_id", "")
         api_secret = self.config.get("api_secret", "")
         recipient = self.config.get("recipient", "")
         api_url = self.config.get("api_url", DEFAULT_API_URL)
+        self.error = None
 
         if not api_key_id or not api_secret or not recipient:
+            self.error = "email_configuration_invalid"
             return False
 
         # Build subject & body
@@ -224,6 +239,11 @@ class EmailChannel(NotificationChannel):
 
         if isinstance(message, dict):
             plan_title = message.get("plan_title", plan_name)
+            try:
+                queued_at = datetime.fromisoformat(message["created_at"])
+                send_time = queued_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            except (KeyError, ValueError, TypeError):
+                pass
             body = self._format_notification(message, send_time)
             ntype = message.get("type", "")
             type_labels = {
@@ -275,29 +295,35 @@ class EmailChannel(NotificationChannel):
         )
 
         try:
+            headers = {"Content-Type": "application/json", "X-API-Key-Id": api_key_id,
+                       "X-Timestamp": timestamp, "X-Nonce": nonce, "X-Signature": signature}
+            if idempotency_key:
+                headers["Idempotency-Key"] = idempotency_key
             req = urllib.request.Request(
                 api_url,
                 data=body_bytes,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-API-Key-Id": api_key_id,
-                    "X-Timestamp": timestamp,
-                    "X-Nonce": nonce,
-                    "X-Signature": signature,
-                },
+                headers=headers,
                 method="POST",
             )
 
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                resp_data = json.loads(resp.read().decode("utf-8"))
+            with _EMAIL_OPENER.open(req, timeout=20) as resp:
+                resp_data = json.loads(resp.read(65536).decode("utf-8"))
                 status = resp_data.get("status", "")
+                if status != "ok":
+                    self.error = "email_delivery_unknown"
                 return status == "ok"
 
         except urllib.error.HTTPError as exc:
             status = exc.code
+            if status in (402, 429):
+                self.error = "email_rate_limited"
+            elif status in (408, 409) or status >= 500:
+                self.error = "email_delivery_unknown"
+            else:
+                self.error = "email_rejected"
             body_text = ""
             try:
-                body_text = exc.read().decode("utf-8", errors="replace")
+                body_text = exc.read(8192).decode("utf-8", errors="replace")
             except Exception:
                 pass
 
@@ -310,7 +336,12 @@ class EmailChannel(NotificationChannel):
                 print(f"[plan-tracker] Email API error {status}")
             return False
 
-        except Exception:
+        except (urllib.error.URLError, OSError, ValueError, AttributeError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            # A lost response may follow acceptance. Retry only failures known to precede submission.
+            self.error = ("email_connection_unavailable"
+                          if isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+                          else "email_delivery_unknown")
             return False
 
     def is_available(self) -> bool:

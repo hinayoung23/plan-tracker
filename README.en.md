@@ -15,9 +15,9 @@ Complete OpenClaw's initial setup, then choose one of the following two ways to 
 ### Download from GitHub
 
 ```bash
-release_url=https://github.com/hinayoung23/plan-tracker/releases/download/v2.14.2
-curl -fLO "$release_url/plan-tracker-2.14.2.tgz"
-openclaw plugins install ./plan-tracker-2.14.2.tgz
+release_url=https://github.com/hinayoung23/plan-tracker/releases/download/v2.15.0
+curl -fLO "$release_url/plan-tracker-2.15.0.tgz"
+openclaw plugins install ./plan-tracker-2.15.0.tgz
 ```
 
 ### Install from ClawHub
@@ -32,13 +32,13 @@ openclaw plugins install clawhub:plan-tracker
 
 The plugin supplies the skill and the notification delivery command. Both plugin installation methods use the same separate Python service for planning tools, data storage, and reminder scheduling. You need **Python 3.12 or later**. The commands below work in Bash and Zsh.
 
-Download the matching service source archive from GitHub Releases and extract it where you plan to keep it. The setup script prepares the dependencies, registers the MCP server, and starts the reminder daemon. This example uses v2.14.2.
+Download the matching service source archive from GitHub Releases and extract it where you plan to keep it. The setup script prepares the dependencies, registers the MCP server, and starts the reminder daemon. This example uses v2.15.0.
 
 ```bash
-release_url=https://github.com/hinayoung23/plan-tracker/releases/download/v2.14.2
-curl -fLO "$release_url/plan_tracker-2.14.2.tar.gz"
-tar -xzf plan_tracker-2.14.2.tar.gz
-cd plan_tracker-2.14.2
+release_url=https://github.com/hinayoung23/plan-tracker/releases/download/v2.15.0
+curl -fLO "$release_url/plan_tracker-2.15.0.tar.gz"
+tar -xzf plan_tracker-2.15.0.tar.gz
+cd plan_tracker-2.15.0
 python3 -m venv .venv
 bash scripts/setup.sh
 source .venv/bin/activate
@@ -81,7 +81,9 @@ python -m plan_tracker.cli webhook-setup --delivery-config ./delivery.json
 openclaw plan-tracker-deliver --help
 ```
 
-The setup command saves the delivery configuration as `webhook_delivery.json` in the data directory. Subsequent runs can reuse that file. The receiver listens at `http://127.0.0.1:9876` by default. If you change the port with `--port`, use `webhook_configure` to update the webhook URL for each affected plan.
+The default chat route is stored in the private `notification-routes.json` file. Existing `webhook_delivery.json` files are accepted during upgrades. The delivery worker defaults to `127.0.0.1:9876` and accepts signed, empty wake-up requests. It claims work directly from the local outbox. On other platforms, run `python -m plan_tracker.cli notification worker`.
+
+Use `notification route-set --route NAME --config PATH` to save another chat route and `notification route-assign --plan PLAN NAME` to assign one or more approved routes. MCP acts as a fallback for an enabled webhook channel with an available chat route. Use `--mirror-to-mcp true` in the local CLI to keep a separate MCP copy.
 
 ### Queue and email delivery
 
@@ -92,20 +94,30 @@ python -m plan_tracker.cli notification fetch
 python -m plan_tracker.cli notification ack NOTIFICATION_ID
 ```
 
-Use `deliver --no-ack` to preview messages as text. By default, `deliver` acknowledges queue entries after printing them. For older OpenClaw deployments that still read `~/.openclaw/cron/jobs.json`, see `cron-setup --help` for polling options. For email, enable the `email` channel and use `email_configure` to set the mail API credentials.
+`notification_fetch` returns up to 100 records by default. Pass the returned `next_cursor` as `cursor` in MCP or `--cursor` in the CLI to continue. Use `notification_claim` and `notification_settle` for exclusive claims. Automation should acknowledge an item after actual delivery.
+
+For email, save `api_key_id`, `api_secret`, and `recipient` in a private JSON file with mode `0600`, then run the local command below. The worker reads credentials from a private store. On startup, the daemon migrates credentials saved in legacy plans.
+
+```bash
+python -m plan_tracker.cli notification email-setup --plan rust-learning --config ./mail.json
+```
+
+On macOS, use `webhook-setup` to manage the shared email and chat worker. Use `notification retry --id ID` to retry a failed delivery. Select an approved `--route` to change the destination for that delivery. If the email response is lost, diagnostics show `email_delivery_unknown` so the local operator can check delivery before retrying.
 
 ### Reminder schedule
 
 | Reminder | Default behavior |
 | --- | --- |
 | Morning check-in | At 08:30 local time, shows the current milestone |
-| Evening review | At 21:30 local time, allows 10 minutes from when the daemon records the reminder |
+| Evening review | Queued at 21:30 local time, with 10 minutes to reply after the first delivery acknowledgment |
 | Milestone reminders | Checks for overdue, upcoming, and stalled milestones. Upcoming alerts start 3 days before the due date |
 | Weekly review | Summarizes progress at 09:00 local time on Mondays |
 
-An evening review can be confirmed as completed, partial, or incomplete. Logging milestone progress in chat during the confirmation window also confirms that day's review. An unconfirmed review is marked incomplete when the window expires. A late manual confirmation is archived with the next day's record.
+An evening review can be confirmed as completed, partial, or incomplete. Use its date or reminder ID to target a specific review. A window that crosses midnight still belongs to the original date. Late manual confirmations correct the original record and appear in the next day's archive.
 
-On startup, the daemon checks the preceding seven days for evening reviews with an expired confirmation window and no confirmation. Since v2.14.2, timeout notifications show the affected dates, and catch-up groups dates for the same plan into one notification.
+By default, a check-in after the review's planned delivery time and before its deadline can confirm the review automatically. Set `--checkin-confirmation same_day` to count earlier check-ins, or use `off` to disable automatic confirmation. Use `--paused-until YYYY-MM-DD` for an inclusive end date and `--resume` to clear the pause. Use `--quiet-start HH:MM --quiet-end HH:MM` to defer notifications during quiet hours. The timeout starts once delivery is acknowledged.
+
+On recovery, the daemon groups expired reviews and summarizes daily reminders missed during downtime or system sleep. Set `--missed-summary-enabled false` to disable the missed-reminder summary.
 
 To change these times, replace `rust-learning` with your plan ID in this example.
 
@@ -120,15 +132,17 @@ python -m plan_tracker.cli reminder configure --plan rust-learning \
 | Component | Responsibility |
 | --- | --- |
 | MCP server | Exposes tools for plans, milestones, check-ins, analysis, and reminder configuration |
-| Reminder daemon | Schedules reminders independently, records daily review state, and enqueues notifications |
-| Webhook receiver | Reads pending notifications, sends them through the Gateway with `openclaw plan-tracker-deliver`, and acknowledges each successful delivery |
-| Local data | Stores plans, check-ins, daily state, the notification queue, and logs |
+| Reminder daemon | Owns the schedule and commits reminder state and outbox items in one transaction |
+| Delivery worker | Leases route-specific work from SQLite, reuses a Gateway connection when supported by the local configuration, and settles or retries items individually |
+| Local data | Stores plans and check-ins in JSON, and runtime state and the outbox in private `runtime.sqlite3` |
 
 On macOS, the `com.plan-tracker.daemon` LaunchAgent manages the daemon. On other platforms, you can start the daemon manually, and the MCP server also checks for it and attempts to start it when needed. See `python -m plan_tracker.cli daemon --help` for start, stop, and status commands.
 
 The setup above defaults to the `data/` directory in the extracted source. Set `PLAN_TRACKER_DATA_DIR` to override this path and use the same directory for the MCP server, daemon, receiver, and CLI. For troubleshooting, check `daemon.log` for reminder generation and `webhook-stderr.log` for delivery.
 
-To upgrade the Python service, point `PLAN_TRACKER_DATA_DIR` at your existing data directory before running the new version's `scripts/setup.sh`. If you use webhook delivery, rerun `webhook-setup` from the new Python environment to reuse the delivery configuration in that directory.
+To upgrade, point `PLAN_TRACKER_DATA_DIR` to your existing data directory and use the new version's `scripts/setup.sh` and `webhook-setup`. Stop the old daemon and delivery worker before switching the directory to the new version. Migration preserves the legacy JSON snapshots and imports unscoped pending notifications to the MCP queue for review.
+
+Run `python -m plan_tracker.cli diagnose` for the configured plugin path and version, the entry point reported by the delivery worker, heartbeats, the next reminder, the oldest pending item, and recent failures. When OpenClaw stages the plugin in a temporary directory, the loaded entry points to that copy.
 
 <a id="reference"></a>
 
@@ -137,10 +151,13 @@ To upgrade the Python service, point `PLAN_TRACKER_DATA_DIR` at your existing da
 | Task | MCP tools |
 | --- | --- |
 | Manage plans and review progress | `plan_create`, `plan_get`, `plan_list`, `plan_update`, `plan_delete`, `plan_analysis` |
-| Manage milestones and log check-ins | `milestone_add`, `milestone_update`, `milestone_current`, `milestone_upcoming`, `checkin_add` |
+| Manage milestones | `milestone_add`, `milestone_update`, `milestone_current`, `milestone_upcoming` |
+| Record and correct check-ins | `checkin_add`, `checkin_history`, `checkin_update`, `checkin_undo` |
 | View or confirm today's progress | `daily_status`, `daily_confirm` |
-| Configure reminders and delivery channels | `reminder_configure`, `reminder_toggle`, `reminder_check_now`, `webhook_configure`, `email_configure` |
-| Consume the notification queue | `notification_fetch`, `notification_ack` |
+| Configure reminders | `reminder_configure`, `reminder_toggle`, `reminder_check_now` |
+| Consume MCP notifications | `notification_claim`, `notification_settle`, `notification_fetch`, `notification_ack` |
+
+Reuse the same `request_id` for retries of a check-in. Look up its record ID in the check-in history before correcting or undoing it. Analysis and weekly reports show hours logged in the last seven days and progress weighted by estimated milestone effort.
 
 A plan has a goal, deadline, and weekly time target. Milestones track status, progress, and estimated hours. Check-ins record progress, time spent, notes, blockers, and morale. For the full data model and conversation workflows, see the [Plan Tracker skill](skill/SKILL.md).
 

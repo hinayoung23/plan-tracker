@@ -21,7 +21,7 @@ This skill works with the plan-tracker MCP Server. The MCP server handles data s
 - `milestone_add` / `milestone_update` / `milestone_current` / `milestone_upcoming`
 - `checkin_add`
 - `daily_confirm` / `daily_status` — daily plan completion confirmation
-- `reminder_configure` / `reminder_toggle` / `email_configure` / `reminder_check_now`
+- `reminder_configure` / `reminder_toggle` / `reminder_check_now`
 - Email sending via REST API (mail.tempbox.cn, free for plan-tracker)
 
 ---
@@ -70,7 +70,7 @@ ReminderConfig
 ├── weekly_checkin_day: monday|...|sunday|""
 ├── weekly_checkin_time: "HH:MM"
 ├── notification_channels: ["mcp", "webhook"] | ["mcp", "webhook", "email"]
-└── email: { enabled, api_url, api_key_id, api_secret, recipient }
+└── email: { enabled, credential_ref }
 ```
 
 ---
@@ -280,14 +280,14 @@ Two daily reminders form a feedback loop for each plan:
 
 ### Evening Review (default: 21:30)
 - Asks user to confirm today's completion: completed / partial / incomplete
-- **10-minute timeout**: if user doesn't respond within 10 minutes, auto-marked as incomplete
+- **10-minute timeout**: the window starts at the first successful delivery acknowledgment, including for a review held during quiet hours. If the window expires without a confirmation or an eligible check-in, the review is marked incomplete.
 - **Late confirmation**: if user confirms after timeout, the confirmation is archived to the next day
 - Configurable: `daily_review_time`, `daily_review_enabled`, `confirmation_timeout_minutes`
 
 ### Daily Confirmation Flow
 
 ```
-Morning (08:30)          Evening (21:30)         Timeout (21:40)
+Morning (08:30)          Evening (21:30)         Timeout (10 min after delivery)
      │                        │                       │
      ├─ Daily checkin sent    ├─ Review sent          ├─ Auto-mark incomplete
      │                        │                       │
@@ -304,17 +304,17 @@ Morning (08:30)          Evening (21:30)         Timeout (21:40)
 ### Daily Tools
 
 - `daily_status(plan_name)` — View today's reminder and confirmation state
-- `daily_confirm(plan_name, status, notes)` — Confirm today's completion
+- `daily_confirm(plan_name, status, notes, target_date?, reminder_id?)` — Confirm the date or reminder ID from the notification
 
 ### Workflow: Daily Confirmation
 
 ```
-User sees evening review reminder at 21:30
+User receives the evening review reminder
 
 1. AI calls daily_status to check state
 2. If user responds "完成了" / "partial" / "没完成":
    → call daily_confirm with appropriate status
-3. If user doesn't respond within 10 minutes:
+3. If the delivery was acknowledged and the confirmation window expires without a response or eligible check-in:
    → system auto-marks as incomplete
    → notification sent: "今天的计划已自动标记为未完成"
 4. If user confirms after timeout:
@@ -323,6 +323,13 @@ User sees evening review reminder at 21:30
 ```
 
 ---
+
+## Check-in corrections and reminder policy
+
+- Reuse the same `request_id` when retrying a check-in. Use `checkin_history` for paginated records and identify updates or undo requests by their check-in ID.
+- Pass the date or reminder ID printed in an evening notification when confirming it. The same-day and off policies are available under `checkin_confirmation`.
+- `reminder_configure` supports `paused_until`, `quiet_start`, and `quiet_end`. Set both quiet fields together and clear both to remove the window. `missed_summary_enabled` controls downtime digests.
+- Keep notification recipients and provider credentials in the local administration workflow.
 
 ## Default Reminder Configuration
 
@@ -345,4 +352,4 @@ Users can customize via `reminder_configure`:
 - Change `daily_checkin_time` / `daily_review_time` to any HH:MM
 - Toggle `daily_checkin_enabled` / `daily_review_enabled`
 - Adjust `confirmation_timeout_minutes` (1-60)
-- Add `"email"` to `notification_channels` and configure via `email_configure`
+- A local operator configures email with `plan-tracker-cli notification email-setup` and chat routes with `notification route-set` and `notification route-assign`. Direct users to that setup without asking for credentials in chat.

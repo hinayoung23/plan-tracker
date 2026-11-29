@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -84,49 +85,83 @@ sys.exit(0 if payload["mode"] == "success" else 7)
                 mod._run_delivery("{}")
             spawn.assert_not_called()
 
-    def test_webhooks_cannot_bypass_backoff_and_success_resets_it(self):
+    def test_full_bridge_pipe_times_out_without_holding_connection_lock(self):
         mod = receiver()
-        poller = mod.SmartPoller("channel", "target")
-        poller._generation = 1
-        clock, calls = [0.0], []
-        results = [mod.DELIVERY_FAIL] * 8 + [mod.DELIVERY_OK, mod.DELIVERY_FAIL]
+        pipe = mod.GatewayPipe()
+        read_fd, write_fd = os.pipe()
+        try:
+            os.set_blocking(write_fd, False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    os.write(write_fd, b"x" * 4096)
+            with os.fdopen(write_fd, "wb") as sink:
+                fake = types.SimpleNamespace(stdin=sink)
+                pipe._process, pipe.version = fake, "test"
+                pipe._hello.set()
+                started = threading.Event()
+                result = []
+                write = pipe._write_frame
 
-        class WebhookStorm:
-            def clear(self):
-                pass
+                def blocked(fd, raw):
+                    started.set()
+                    write(fd, raw, timeout=0.15)
 
-            def wait(self, timeout):
-                clock[0] += min(1, timeout)
-                return True
+                with patch.object(pipe, "_start", return_value=(fake, pipe._hello)), \
+                        patch.object(pipe, "_write_frame", side_effect=blocked), patch.object(pipe, "close") as close:
+                    worker = threading.Thread(target=lambda: result.append(pipe.send({"message": "synthetic"})))
+                    worker.start()
+                    self.assertTrue(started.wait(1))
+                    self.assertTrue(pipe._lock.acquire(timeout=0.05))
+                    pipe._lock.release()
+                    worker.join(1)
+                    self.assertEqual(result, [{"ok": False, "code": "transport_timeout"}])
+                    close.assert_called_once_with(expected=fake)
+        finally:
+            os.close(read_fd)
 
-        def deliver(*args):
-            calls.append(clock[0])
-            if results:
-                return results.pop(0)
-            poller._generation += 1
-            return mod.DELIVERY_FAIL
-
-        poller._wakeup = WebhookStorm()
-        mod.time = types.SimpleNamespace(monotonic=lambda: clock[0])
-        mod._deliver_pending = deliver
-        poller._poll_loop(1)
-        waits = [b - a for a, b in zip(calls, calls[1:])]
-        self.assertEqual(waits[:8], [30, 60, 120, 240, 480, 600, 3600, 3600])
-        self.assertEqual(waits[-1], 30)
+    def test_stream_multiplexes_requests_and_reuses_client(self):
+        script = """
+const plugin = require('./src/index.js');
+let created = 0;
+class Client {
+  constructor(options) { this.options = options; created++; }
+  start() { this.options.onHelloOk(); }
+  stop() {}
+  async request(method, params) {
+    if (method !== 'send' || !params.idempotencyKey || created !== 1) throw new Error('bad request');
+  }
+}
+plugin.deliveryStream({gateway:{mode:'local',port:12345}}, async () => ({
+  GatewayClient: Client, resolveGatewayAuth() { return {mode:'none'}; },
+})).catch(() => { process.exitCode = 1; });
+"""
+        payload = {"channel": "demo", "target": "fake", "message": "synthetic", "idempotencyKey": "stable"}
+        records = [{"id": format(i, "032x"), "payload": payload} for i in range(1, 4)]
+        records.append({"id": format(4, "032x"), "payload": {**payload, "message": "x" * 33000}})
+        result = subprocess.run(["node", "-e", script],
+                                input="x" * 200000 + "\n" + "\n".join(json.dumps(item) for item in records) + "\n", text=True,
+                                capture_output=True, cwd=Path(__file__).parent, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        results = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(results[0]["protocol"], "plan-tracker-delivery/1")
+        self.assertEqual(Path(results[0]["pluginPath"]).resolve(), (Path(__file__).parent / "src/index.js").resolve())
+        self.assertEqual(sum(item.get("ok") is True for item in results), 3)
+        self.assertIn({"id": format(4, "032x"), "ok": False, "code": "INVALID_REQUEST"}, results)
 
     def test_cli_error_returns_to_host_cleanup(self):
         script = '''
 const plugin = require('./src/index.js');
 let action;
-const command = { command() { return this; }, description() { return this; },
+const command = { command() { return this; }, description() { return this; }, option() { return this; },
   action(fn) { action = fn; return this; } };
 plugin.register({registerCli(register) { register({program: command}); }});
 action().then(() => console.log('HOST_CLEANUP_REACHED'));
 '''
-        result = subprocess.run(["node", "-e", script], input="{}", text=True,
+        result = subprocess.run(["node", "-e", script], input='{"message":SYNTHETIC_PRIVATE_FRAGMENT}', text=True,
                                 capture_output=True, cwd=Path(__file__).parent, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertIn("HOST_CLEANUP_REACHED", result.stdout)
+        self.assertNotIn("SYNTHETIC_PRIVATE_FRAGMENT", result.stderr)
         manifest = json.loads((Path(__file__).parent / "openclaw.plugin.json").read_text())
         self.assertIn("plan-tracker-deliver", manifest["activation"]["onCommands"])
 
